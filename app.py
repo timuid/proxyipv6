@@ -21,6 +21,7 @@ import hashlib
 import string
 import psutil
 import subprocess
+import ipaddress
 from flask import Flask, request, jsonify, render_template_string, session, redirect, url_for
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
@@ -32,11 +33,11 @@ app = Flask(__name__)
 app.secret_key = "hproxy_ultimate_fusion_secret_key_2026"
 
 # --- SYSTEM SETTINGS & PERSISTENCE PATHS ---
-CONF_PATH = "/etc/3proxy/3proxy.cfg"
-BIN_PATH = "/usr/bin/3proxy"
-SAVE_DATA_PATH = "config_save.json"          # Cấu hình & Trạng thái mạng gốc IPv6
-JSON_STATE_FILE = "forwarder_state.json"      # Cấu hình & Trạng thái Forwarder Tunnel
-LOG_FILE = "system_activity.log"             # Nhật ký hoạt động toàn diện của ứng dụng
+CONF_PATH = os.environ.get("CONF_PATH", "/etc/3proxy/3proxy.cfg")
+BIN_PATH = os.environ.get("BIN_PATH", "/usr/bin/3proxy")
+SAVE_DATA_PATH = os.environ.get("SAVE_DATA_PATH", "config_save.json")          # Cấu hình & Trạng thái mạng gốc IPv6
+JSON_STATE_FILE = os.environ.get("JSON_STATE_FILE", "forwarder_state.json")      # Cấu hình & Trạng thái Forwarder Tunnel
+LOG_FILE = os.environ.get("LOG_FILE", "system_activity.log")             # Nhật ký hoạt động toàn diện của ứng dụng
 
 ADMIN_USER = "admin"
 ADMIN_PASS = "123"
@@ -46,6 +47,7 @@ REQUEST_TIMEOUT = 3                          # Giảm timeout xuống 3s để t
 LOCAL_PORT_START = 5500
 MAX_WORKERS_TAB2 = 500
 SPEED_URL = "https://httpbin.org/stream-bytes/102400"
+IP_DISCOVERY_INTERVAL = 20
 TIER1_IP_APIS = ["https://api64.ipify.org?format=json", "https://api.ipify.org", "https://ipv4.icanhazip.com/"]
 COUNTRY_APIS = ["http://ip-api.com/json/{}", "https://ipwhois.app/json/{}"]
 
@@ -53,6 +55,9 @@ COUNTRY_APIS = ["http://ip-api.com/json/{}", "https://ipwhois.app/json/{}"]
 auto_rotate_active = False
 rotate_interval = 5
 connection_rotate_active = False
+public_ip_watcher_active = True
+last_discovered_ipv4 = ""
+last_discovered_ipv6_prefix = ""
 TAB1_BEGIN, TAB1_END = "# BEGIN TAB1\n", "# END TAB1\n"
 IPV6_GRACE_SECONDS = 180
 pending_ipv6_cleanup = []
@@ -136,20 +141,100 @@ def get_local_ip():
     except:
         return "127.0.0.1"
 
-def get_sys_info():
-    iface = subprocess.getoutput("ip -4 route ls | grep default | awk '{print $5}'").strip() or "eth0"
-    prefix = subprocess.getoutput("ip -6 addr show scope global | grep inet6 | grep -v 'fe80' | head -n1 | awk '{print $2}' | cut -d'/' -f1 | awk -F: '{print $1\":\"$2\":\"$3\":\"$4}'").strip()
-    host_ip = ""
-    for url in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+def normalize_ipv6_prefix(value):
+    value = (value or "").strip()
+    if not value:
+        return ""
+    try:
+        if "/" in value:
+            network = ipaddress.IPv6Network(value, strict=False)
+            parts = network.network_address.exploded.split(":")[:4]
+        else:
+            addr = ipaddress.IPv6Address(value)
+            parts = addr.exploded.split(":")[:4]
+        return ":".join(part.lstrip("0") or "0" for part in parts)
+    except Exception:
+        parts = value.split(":")[:4]
+        return ":".join(parts) if len(parts) == 4 else value
+
+def detect_default_iface():
+    for cmd in (
+        "ip -4 route show default 2>/dev/null | awk 'NR==1{print $5}'",
+        "ip -6 route show default 2>/dev/null | awk 'NR==1{print $5}'",
+        "route -n get default 2>/dev/null | awk '/interface:/{print $2}'",
+    ):
+        iface = subprocess.getoutput(cmd).strip().split("\n")[0]
+        if iface:
+            return iface
+    return "eth0"
+
+def detect_ipv6_prefix(iface=None):
+    iface_filter = f" dev {iface}" if iface else ""
+    commands = [
+        f"ip -6 addr show{iface_filter} scope global 2>/dev/null | awk '/inet6/ && $2 !~ /^fe80/ {{print $2; exit}}'",
+        "ifconfig 2>/dev/null | awk '/inet6 / && $2 !~ /^fe80/ {print $2; exit}'",
+    ]
+    for cmd in commands:
+        raw = subprocess.getoutput(cmd).strip().split("\n")[0]
+        prefix = normalize_ipv6_prefix(raw)
+        if prefix:
+            return prefix
+    return ""
+
+def fetch_public_ip(version=None):
+    urls = {
+        4: ["https://api.ipify.org", "https://ipv4.icanhazip.com/", "https://ifconfig.me/ip"],
+        6: ["https://api64.ipify.org", "https://ipv6.icanhazip.com/"],
+        None: ["https://api.ipify.org", "https://api64.ipify.org", "https://ifconfig.me/ip"],
+    }.get(version, [])
+    for url in urls:
         try:
-            host_ip = requests.get(url, timeout=2).text.strip()
-            if host_ip:
-                break
-        except:
+            ip = requests.get(url, timeout=2, verify=False).text.strip()
+            if not ip:
+                continue
+            parsed = ipaddress.ip_address(ip)
+            if version and parsed.version != version:
+                continue
+            return ip
+        except Exception:
             continue
-    if not host_ip:
-        host_ip = subprocess.getoutput("hostname -I | awk '{print $1}'").strip()
+    return ""
+
+def get_sys_info():
+    iface = detect_default_iface()
+    prefix = detect_ipv6_prefix(iface)
+    host_ip = fetch_public_ip(4) or subprocess.getoutput("hostname -I | awk '{print $1}'").strip()
     return iface, prefix, host_ip
+
+def sync_detected_network(force=False):
+    global last_discovered_ipv4, last_discovered_ipv6_prefix
+    iface, prefix, host_ip = get_sys_info()
+    saved = load_user_config()
+    changed = force
+    if host_ip and host_ip != saved.get("host_ip"):
+        saved["host_ip"] = host_ip
+        last_discovered_ipv4 = host_ip
+        changed = True
+    if iface and iface != saved.get("iface"):
+        saved["iface"] = iface
+        changed = True
+    if prefix and prefix != saved.get("prefix"):
+        saved["prefix"] = prefix
+        last_discovered_ipv6_prefix = prefix
+        changed = True
+    if changed:
+        save_user_config(saved)
+        write_sys_log(f"Đồng bộ IP tự động: IPv4={host_ip or '-'} | IPv6 prefix={prefix or '-'} | iface={iface}")
+    return {"iface": iface, "prefix": prefix, "host_ip": host_ip, "changed": changed}
+
+def public_ip_watcher_loop():
+    while True:
+        if public_ip_watcher_active:
+            try:
+                sync_detected_network(force=False)
+            except Exception as e:
+                write_sys_log(f"Lỗi bộ theo dõi đổi IP: {e}", "WARN")
+        time.sleep(IP_DISCOVERY_INTERVAL)
 
 def discover_proxy_check_host(port):
     saved = load_user_config()
@@ -396,6 +481,7 @@ def restart_saved_forwarders(silent=False):
             if upstream:
                 new_local_port = LOCAL_PORT_START + idx
                 start_http_forwarder(new_local_port, upstream, listen_ip="0.0.0.0")
+                open_firewall_port(new_local_port)
                 f["local"] = f"{iplan}:{new_local_port}"
     if not silent:
         save_forwarders_state()
@@ -467,6 +553,61 @@ def process_proxy_batch_forwarder(raw_proxy_text, is_local_ip):
     restart_saved_forwarders()
     return SAVED_FORWARDERS
 
+# --- FIREWALL & PORT EXPOSURE UTILS ---
+def command_exists(name):
+    return bool(shutil.which(name))
+
+def run_quiet(cmd):
+    try:
+        return subprocess.run(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8).returncode == 0
+    except Exception:
+        return False
+
+def open_firewall_port(port, proto="tcp"):
+    try:
+        port = int(port)
+    except Exception:
+        return False
+    commands = []
+    if command_exists("ufw"):
+        commands.append(f"ufw allow {port}/{proto}")
+    if command_exists("firewall-cmd"):
+        commands.extend([
+            f"firewall-cmd --permanent --add-port={port}/{proto}",
+            "firewall-cmd --reload",
+        ])
+    if command_exists("iptables"):
+        commands.append(f"iptables -C INPUT -p {proto} --dport {port} -j ACCEPT || iptables -I INPUT -p {proto} --dport {port} -j ACCEPT")
+    ok = False
+    for cmd in commands:
+        ok = run_quiet(cmd) or ok
+    return ok
+
+def open_firewall_range(start_port, count):
+    opened = 0
+    try:
+        start_port, count = int(start_port), int(count)
+    except Exception:
+        return 0
+    if count <= 0:
+        return 0
+    end_port = start_port + count - 1
+    batched = []
+    if command_exists("ufw"):
+        batched.append(f"ufw allow {start_port}:{end_port}/tcp")
+    if command_exists("firewall-cmd"):
+        batched.extend([f"firewall-cmd --permanent --add-port={start_port}-{end_port}/tcp", "firewall-cmd --reload"])
+    if command_exists("iptables"):
+        batched.append(f"iptables -C INPUT -p tcp --match multiport --dports {start_port}:{end_port} -j ACCEPT || iptables -I INPUT -p tcp --match multiport --dports {start_port}:{end_port} -j ACCEPT")
+    for cmd in batched:
+        if run_quiet(cmd):
+            opened = count
+    if not batched:
+        write_sys_log("Không phát hiện ufw/firewalld/iptables; bỏ qua mở tường lửa tự động.", "WARN")
+    elif opened:
+        write_sys_log(f"Đã yêu cầu mở tường lửa TCP {start_port}-{end_port}.")
+    return opened
+
 # --- SECURITY SYSTEM CONTROL ---
 @app.before_request
 def require_login():
@@ -500,6 +641,13 @@ def index():
 def deploy():
     try:
         d = request.json
+        detected = sync_detected_network(force=True)
+        if detected.get('host_ip'):
+            d['host_ip'] = detected['host_ip']
+        if detected.get('iface') and not d.get('iface'):
+            d['iface'] = detected['iface']
+        if detected.get('prefix'):
+            d['prefix'] = detected['prefix']
         save_user_config(d)
         iface, prefix, auth, bind = d['iface'], d['prefix'], d['auth'], d.get('bind_ip', '0.0.0.0')
         cfg = []
@@ -523,8 +671,9 @@ def deploy():
             f.write(full.replace("\\n", "\n"))
         os.system("pkill -9 3proxy > /dev/null 2>&1")
         ensure_3proxy_running()
-        write_sys_log(f"Triển khai dải proxy gốc: Cấp phát thành công {d['count']} cổng IPv6.")
-        return jsonify({"message": "✅ Triển khai hệ thống IPv6 gốc thành công!"})
+        open_firewall_range(int(d['portStart']), len(cfg))
+        write_sys_log(f"Triển khai dải proxy gốc: Cấp phát thành công {len(cfg)}/{d['count']} cổng IPv6.")
+        return jsonify({"message": f"✅ Triển khai hệ thống IPv6 gốc thành công ({len(cfg)} cổng)!", "detected": detected})
     except Exception as e:
         write_sys_log(f"Lỗi triển khai cấu hình gốc: {e}", "ERROR")
         return jsonify({"message": f"❌ Deploy lỗi: {e}"}), 500
@@ -652,18 +801,30 @@ def api_status():
 
 @app.route('/api/install_3proxy', methods=['POST'])
 def install_3proxy():
-    commands = [
-        "wget -q https://github.com/3proxy/3proxy/releases/download/0.9.4/3proxy-0.9.4.x86_64.deb -O /tmp/3proxy.deb",
-        "dpkg -i /tmp/3proxy.deb || apt -f install -y",
-        "mkdir -p /etc/3proxy/logs", "cp /usr/bin/3proxy /usr/local/bin/ > /dev/null 2>&1", "chmod +x /usr/local/bin/3proxy"
-    ]
     try:
-        write_sys_log("Khởi chạy lệnh cài đặt 3Proxy nhị phân từ kho lưu trữ.")
+        write_sys_log("Khởi chạy quy trình cài đặt 3Proxy tự động đa Linux/Docker.")
+        commands = [
+            "mkdir -p /etc/3proxy/logs",
+            "if command -v apt-get >/dev/null 2>&1; then apt-get update -y && apt-get install -y 3proxy iproute2 iptables curl wget ca-certificates; fi",
+            "if command -v dnf >/dev/null 2>&1; then dnf install -y 3proxy iproute iptables curl wget ca-certificates || true; fi",
+            "if command -v yum >/dev/null 2>&1; then yum install -y epel-release || true; yum install -y 3proxy iproute iptables curl wget ca-certificates || true; fi",
+            "if command -v apk >/dev/null 2>&1; then apk add --no-cache 3proxy iproute2 iptables curl wget ca-certificates; fi",
+            "if ! command -v 3proxy >/dev/null 2>&1; then wget -q https://github.com/3proxy/3proxy/releases/download/0.9.4/3proxy-0.9.4.x86_64.deb -O /tmp/3proxy.deb && (dpkg -i /tmp/3proxy.deb || apt-get -f install -y); fi",
+            "if command -v 3proxy >/dev/null 2>&1; then cp $(command -v 3proxy) /usr/local/bin/3proxy 2>/dev/null || true; chmod +x /usr/local/bin/3proxy 2>/dev/null || true; fi",
+        ]
         for cmd in commands:
-            subprocess.run(cmd, shell=True, check=True)
-        return jsonify({"message": "✅ Cài đặt 3Proxy hoàn tất thành công!"})
+            subprocess.run(cmd, shell=True, check=False)
+        if not shutil.which("3proxy") and not os.path.exists(BIN_PATH) and not os.path.exists("/usr/local/bin/3proxy"):
+            raise RuntimeError("Chưa tìm thấy binary 3proxy sau khi cài. Hãy chạy Dockerfile hoặc cài gói 3proxy thủ công theo README.")
+        ensure_3proxy_running()
+        return jsonify({"message": "✅ Cài đặt/kiểm tra 3Proxy hoàn tất! Có thể chạy trên Docker hoặc Linux phổ biến."})
     except Exception as e:
-        return jsonify({"message": f"❌ Lỗi cài đặt: {str(e)}"})
+        write_sys_log(f"Lỗi cài đặt 3Proxy: {e}", "ERROR")
+        return jsonify({"message": f"❌ Lỗi cài đặt: {str(e)}"}), 500
+
+@app.route('/api/system_info')
+def api_system_info():
+    return jsonify(sync_detected_network(force=True))
 
 @app.route('/api/auto_rotate/toggle', methods=['POST'])
 def toggle_auto_rotate():
@@ -785,29 +946,35 @@ HTML_DASHBOARD = r"""
     <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
     <script src="https://stackpath.bootstrapcdn.com/bootstrap/4.5.2/js/bootstrap.min.js"></script>
     <style>
-        :root { --bg: #0b0e14; --card: #151921; --card-border: #262c36; --primary: #3b82f6; --success: #10b981; --danger: #ef4444; --warning: #f59e0b; --text-main: #e2e8f0; --text-dim: #94a3b8; }
-        body { background: var(--bg); color: var(--text-main); font-family: -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; padding: 15px; }
-        .card { background: var(--card); border: 1px solid var(--card-border); border-radius: 12px; padding: 15px; margin-bottom: 15px; }
-        h3 { font-size: 0.85rem; text-transform: uppercase; color: var(--primary); border-bottom: 1px solid var(--card-border); padding-bottom: 8px; margin-bottom: 12px; font-weight: bold; }
-        input, select, textarea { width: 100%; padding: 8px 12px; background: #000; border: 1px solid var(--card-border); color: #fff; border-radius: 6px; font-size: 0.85rem; box-sizing: border-box; }
-        .btn-sm { font-weight: 600; font-size: 0.75rem; border-radius: 6px; padding: 6px 12px; }
-        .table-wrap { max-height: 520px; overflow-y: auto; background: #000; border: 1px solid var(--card-border); border-radius: 8px; }
+        :root { --bg: #070b12; --card: rgba(21,25,33,.92); --card-border: rgba(148,163,184,.16); --primary: #3b82f6; --success: #10b981; --danger: #ef4444; --warning: #f59e0b; --text-main: #e2e8f0; --text-dim: #94a3b8; --glass: rgba(15,23,42,.72); }
+        * { scrollbar-width: thin; scrollbar-color: #334155 #020617; }
+        body { background: radial-gradient(circle at top left, rgba(59,130,246,.18), transparent 28%), linear-gradient(135deg, #070b12 0%, #111827 100%); color: var(--text-main); font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 15px; min-height:100vh; }
+        .card { background: var(--card); border: 1px solid var(--card-border); border-radius: 16px; padding: 16px; margin-bottom: 15px; box-shadow: 0 18px 40px rgba(0,0,0,.26); backdrop-filter: blur(10px); transition: transform .18s ease, border-color .18s ease, box-shadow .18s ease; }
+        .card:hover { transform: translateY(-1px); border-color: rgba(59,130,246,.32); box-shadow: 0 22px 46px rgba(0,0,0,.32); }
+        h3 { font-size: 0.88rem; text-transform: uppercase; color: var(--primary); border-bottom: 1px solid var(--card-border); padding-bottom: 9px; margin-bottom: 13px; font-weight: 800; letter-spacing:.03em; }
+        label { color: #cbd5e1; font-size:.78rem; font-weight:700; }
+        input, select, textarea { width: 100%; padding: 9px 12px; background: rgba(2,6,23,.9); border: 1px solid var(--card-border); color: #fff; border-radius: 10px; font-size: 0.85rem; box-sizing: border-box; outline:none; transition: border-color .18s, box-shadow .18s, background .18s; }
+        input:focus, select:focus, textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(59,130,246,.16); background:#020617; }
+        .btn, .btn-sm, .btn-direct { font-weight: 700; font-size: 0.75rem; border-radius: 10px; padding: 7px 12px; transition: transform .16s ease, filter .16s ease, box-shadow .16s ease; }
+        .btn:hover, .btn-direct:hover { transform: translateY(-1px); filter: brightness(1.08); box-shadow: 0 8px 18px rgba(0,0,0,.25); }
+        .table-wrap { max-height: 520px; overflow-y: auto; background: rgba(2,6,23,.8); border: 1px solid var(--card-border); border-radius: 12px; }
         table { width: 100%; border-collapse: collapse; }
-        th { background: #1f2937; color: var(--text-dim); font-size: 0.7rem; text-transform: uppercase; padding: 10px; position: sticky; top:0; z-index:5; }
-        td { padding: 8px 10px; border-bottom: 1px solid var(--card-border); font-size: 0.75rem; vertical-align: middle; }
-        #console { background: #05070a; color: #10b981; padding: 10px; border-radius: 6px; height: 140px; overflow-y: auto; font-family: monospace; font-size: 0.7rem; border: 1px solid #222; }
-        .status-badge { padding: 2px 6px; border-radius: 4px; font-size: 0.65rem; font-weight: bold; display: inline-block; }
+        th { background: #111827; color: var(--text-dim); font-size: 0.7rem; text-transform: uppercase; padding: 11px; position: sticky; top:0; z-index:5; }
+        td { padding: 9px 10px; border-bottom: 1px solid rgba(148,163,184,.1); font-size: 0.75rem; vertical-align: middle; }
+        tr { transition: background .16s; } tr:hover { background: rgba(59,130,246,.08); }
+        #console { background: #020617; color: #22c55e; padding: 12px; border-radius: 10px; height: 140px; overflow-y: auto; font-family: 'SFMono-Regular', Consolas, monospace; font-size: 0.72rem; border: 1px solid #1e293b; }
+        .status-badge { padding: 3px 7px; border-radius: 999px; font-size: 0.65rem; font-weight: 800; display: inline-block; }
         .badge-live { background: rgba(16, 185, 129, 0.15); color: var(--success); border: 1px solid var(--success); }
         .badge-dead { background: rgba(239, 68, 68, 0.15); color: var(--danger); border: 1px solid var(--danger); }
         .badge-checking { background: rgba(245, 158, 11, 0.15); color: var(--warning); border: 1px solid var(--warning); }
-        .copy-btn { cursor: pointer; color: var(--primary); margin-left: 6px; font-size: 0.85rem; }
-        .copy-btn:hover { color: #60a5fa; }
-        .status-dot { height: 8px; width: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; }
-        .online { background: var(--success); } .offline { background: var(--danger); }
-        .btn-direct { background-color: #e67e22; color: #fff; font-weight: bold; font-size: 0.75rem; border-radius: 6px; border: none; padding: 8px 12px; transition: 0.2s; }
-        .btn-direct:hover { background-color: #d35400; transform: translateY(-1px); }
-        .ip-badge-tab2 { font-family: monospace; color: #38bdf8; background: rgba(56, 189, 248, 0.1); padding: 2px 6px; border-radius: 4px; border: 1px solid rgba(56, 189, 248, 0.2); word-break: break-all; }
-        .country-badge-tab2 { font-weight: bold; color: #fbbf24; background: rgba(251, 191, 36, 0.1); padding: 2px 6px; border-radius: 4px; border: 1px solid rgba(251, 191, 36, 0.2); }
+        .copy-btn { cursor: pointer; color: var(--primary); margin-left: 6px; font-size: 0.9rem; transition: transform .16s, color .16s; }
+        .copy-btn:hover { color: #60a5fa; transform: scale(1.12); }
+        .status-dot { height: 8px; width: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; box-shadow:0 0 12px currentColor; }
+        .online { background: var(--success); color:var(--success); } .offline { background: var(--danger); color:var(--danger); }
+        .btn-direct { background: linear-gradient(135deg, #f97316, #f59e0b); color: #fff; border: none; }
+        .ip-badge, .ip-badge-tab2 { font-family: 'SFMono-Regular', Consolas, monospace; color: #38bdf8; background: rgba(56, 189, 248, 0.1); padding: 3px 7px; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.22); word-break: break-all; }
+        .country-badge-tab2 { font-weight: bold; color: #fbbf24; background: rgba(251, 191, 36, 0.1); padding: 3px 7px; border-radius: 999px; border: 1px solid rgba(251, 191, 36, 0.2); }
+        #toast { pointer-events:none; transform: translateY(10px); }
     </style>
 </head>
 <body>
@@ -941,17 +1108,18 @@ HTML_DASHBOARD = r"""
     </div>
 </div>
 
-<div id="toast" style="position:fixed; bottom: 20px; right: 20px; z-index: 1000; min-width: 240px; background-color: #1e293b; color: #38bdf8; border: 1px solid #3b82f6; padding: 12px 18px; border-radius: 8px; opacity: 0; transition: opacity 0.4s; font-weight:bold; font-size:0.8rem; box-shadow:0 4px 12px rgba(0,0,0,0.5);"></div>
+<div id="toast" style="position:fixed; bottom:20px; right:20px; z-index:1000; min-width:260px; background:rgba(15,23,42,.92); color:#93c5fd; border:1px solid rgba(59,130,246,.45); padding:12px 18px; border-radius:12px; opacity:0; transition:opacity .35s, transform .35s; font-weight:800; font-size:.82rem; box-shadow:0 14px 34px rgba(0,0,0,.42); backdrop-filter:blur(8px);"></div>
 
 <script>
     let checkingState = {}; 
     let isCheckingTab2 = false;
+    let lastAutoSyncSignature = "";
 
     function showToast(msg, count = 0){ 
         let finalMsg = msg;
         if (count > 0) finalMsg = `🎉 Đã sao chép thành công ${count} dòng dữ liệu!`;
-        const t = $("#toast"); t.text(finalMsg); t.css('opacity', 1); 
-        setTimeout(()=>t.css('opacity', 0), 3000); 
+        const t = $("#toast"); t.text(finalMsg); t.css({opacity: 1, transform: "translateY(0)"}); 
+        setTimeout(()=>t.css({opacity: 0, transform: "translateY(10px)"}), 2600); 
     }
 
     function copyToClipboard(text, successMsg, count = 0) {
@@ -1055,6 +1223,13 @@ HTML_DASHBOARD = r"""
         };
         showToast("Đang kích hoạt và gán dải mạng gốc...");
         const res = await fetch('/api/deploy', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)});
+        const d = await res.json();
+        if (d.detected) {
+            if (d.detected.host_ip) document.getElementById('host_ip').value = d.detected.host_ip;
+            if (d.detected.prefix) document.getElementById('prefix').value = d.detected.prefix;
+            if (d.detected.iface) document.getElementById('iface').value = d.detected.iface;
+        }
+        showToast(d.message || 'Đã triển khai xong.');
         await loadNativeData(); checkAllNative();
     }
 
@@ -1068,7 +1243,7 @@ HTML_DASHBOARD = r"""
             <td>
                 <button class="btn btn-primary btn-sm px-2 py-1" onclick="checkNativeProxy('${p.port}')">🔍</button>
                 <button class="btn btn-warning btn-sm px-2 py-1 text-dark" onclick="rotateNativeSingle('${p.port}')">🔄</button>
-                <button class="btn btn-danger btn-sm px-2 py-1" onclick="deleteNativeSingle('${p.port}')">🗑️</button>
+                <button class="btn btn-danger btn-sm px-2 py-1" onclick="deleteSingleNative('${p.port}')">🗑️</button>
             </td>
         </tr>`).join('');
     }
@@ -1245,6 +1420,25 @@ HTML_DASHBOARD = r"""
         copyToClipboard(ports.trim(), "Đã copy list cổng Tunnel!", rows.length);
     }
 
+
+    async function autoSyncSystemIpFields(showNotice = false) {
+        try {
+            const resp = await fetch('/api/system_info');
+            const d = await resp.json();
+            const signature = `${d.host_ip}|${d.prefix}|${d.iface}`;
+            if (d.host_ip) document.getElementById('host_ip').value = d.host_ip;
+            if (d.prefix) document.getElementById('prefix').value = d.prefix;
+            if (d.iface) document.getElementById('iface').value = d.iface;
+            if (lastAutoSyncSignature && signature !== lastAutoSyncSignature) {
+                await loadNativeData();
+                showToast(`🔄 Đã phát hiện đổi IP và đồng bộ IPv4/IPv6 mới: ${d.host_ip || '-'} / ${d.prefix || '-'}`);
+            } else if (showNotice) {
+                showToast(`✅ Đã lấy IPv4/IPv6 tự động: ${d.host_ip || '-'} / ${d.prefix || '-'}`);
+            }
+            lastAutoSyncSignature = signature;
+        } catch(e){}
+    }
+
     $(document).ready(function() {
         setInterval(async () => {
             try {
@@ -1258,6 +1452,8 @@ HTML_DASHBOARD = r"""
             } catch(e){}
         }, 3000);
 
+        autoSyncSystemIpFields(true);
+        setInterval(() => autoSyncSystemIpFields(false), 20000);
         loadNativeData(); refreshForwarderTable();
     });
 </script>
@@ -1272,10 +1468,15 @@ if __name__ == "__main__":
     connection_rotate_active = bool(cfg.get('connectionRotateActive', False))
     
     threading.Thread(target=auto_rotate_loop, daemon=True).start()
+    threading.Thread(target=public_ip_watcher_loop, daemon=True).start()
+    sync_detected_network(force=True)
     load_forwarders_state()
     
     if not os.path.exists(BIN_PATH) and not shutil.which("3proxy"):
-        os.system("apt update && apt install -y sudo curl wget net-tools jq nano 3proxy iproute2")
+        if shutil.which("apt-get"):
+            os.system("apt-get update -y && apt-get install -y sudo curl wget net-tools jq nano 3proxy iproute2")
+        elif shutil.which("apk"):
+            os.system("apk add --no-cache curl wget 3proxy iproute2")
     os.system("mkdir -p /etc/3proxy")
     
     app.run(host='0.0.0.0', port=88, debug=False, threaded=True)

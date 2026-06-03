@@ -1,0 +1,14 @@
+services:
+  proxyipv6:
+    build: .
+    container_name: proxyipv6
+    restart: unless-stopped
+    network_mode: host
+    privileged: true
+    environment:
+      SAVE_DATA_PATH: /data/config_save.json
+      JSON_STATE_FILE: /data/forwarder_state.json
+      LOG_FILE: /data/system_activity.log
+    volumes:
+      - ./data:/data
+      - /etc/3proxy:/etc/3proxy
