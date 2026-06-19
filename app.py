@@ -1,1281 +1,676 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""Tor HTTP Centralized Matrix Manager.
+
+Ứng dụng Flask quản lý một process Tor duy nhất với nhiều HTTPTunnelPort,
+lưu trạng thái cổng, kiểm tra IP exit, chỉnh sửa torrc và giao diện tiếng Việt.
 """
-Proxy Tool Ultimate & IPv6 Manager - Fusion Edition v34.0
-Consolidated UI: 2 Tabs Architecture (Tab 1: Native Engine / Tab 2: Forwarder Tunnel Hub)
-Realtime Auto-Check on Creation & Boosted Tab 1 Check Speed.
-Full State Persistence & Engineered DOM Copy All Algorithms.
-Optimized for Execution inside Python /venv/ Environments.
-"""
-import os
-import sys
-import socket
-import threading
-import base64
-import random
-import time
-import requests
 import json
+import os
+import re
+import secrets
 import shutil
-import hashlib
-import string
-import psutil
 import subprocess
-from flask import Flask, request, jsonify, render_template_string, session, redirect, url_for
-from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
+import threading
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import psutil
+import requests
 import urllib3
+from flask import Flask, jsonify, redirect, render_template_string, request, session, url_for
+from flask_wtf.csrf import CSRFProtect
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+# ==============================================================================
+# 1. KHỞI TẠO CẤU HÌNH BIẾN MÔI TRƯỜNG & CORE CONFIG
+# ==============================================================================
+APP_HOST = os.getenv("APP_HOST", "0.0.0.0")
+APP_PORT = int(os.getenv("APP_PORT", "5050"))
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "123")
+MAX_INSTANCES = int(os.getenv("MAX_INSTANCES", "1000"))
+
+SINGLE_TORRC_PATH = os.getenv("SINGLE_TORRC_PATH", "/etc/tor/torrc")
+SINGLE_TOR_DATA = os.getenv("SINGLE_TOR_DATA", "/var/lib/tor")
+SINGLE_CONTROL_PORT = int(os.getenv("SINGLE_CONTROL_PORT", "9051"))
+STATE_FILE = os.getenv("STATE_FILE", "tor_matrix_state.json")
+SPEED_URL = os.getenv("SPEED_URL", "https://httpbin.org/stream-bytes/102400")
+
 app = Flask(__name__)
-app.secret_key = "hproxy_ultimate_fusion_secret_key_2026"
+app.secret_key = os.getenv("FLASK_SECRET_KEY", secrets.token_hex(32))
+csrf = CSRFProtect(app)
 
-# --- SYSTEM SETTINGS & PERSISTENCE PATHS ---
-CONF_PATH = "/etc/3proxy/3proxy.cfg"
-BIN_PATH = "/usr/bin/3proxy"
-SAVE_DATA_PATH = "config_save.json"          # Cấu hình & Trạng thái mạng gốc IPv6
-JSON_STATE_FILE = "forwarder_state.json"      # Cấu hình & Trạng thái Forwarder Tunnel
-LOG_FILE = "system_activity.log"             # Nhật ký hoạt động toàn diện của ứng dụng
-
-ADMIN_USER = "admin"
-ADMIN_PASS = "123"
-
-# --- CONFIG NET ENGINE ---
-REQUEST_TIMEOUT = 3                          # Giảm timeout xuống 3s để tăng tốc độ quét mạng gốc
-LOCAL_PORT_START = 5500
-MAX_WORKERS_TAB2 = 500
-SPEED_URL = "https://httpbin.org/stream-bytes/102400"
-TIER1_IP_APIS = ["https://api64.ipify.org?format=json", "https://api.ipify.org", "https://ipv4.icanhazip.com/"]
+TIER1_IP_APIS = ["https://ipv4.icanhazip.com/", "https://ipv6.icanhazip.com/", "https://api.ipify.org"]
 COUNTRY_APIS = ["http://ip-api.com/json/{}", "https://ipwhois.app/json/{}"]
 
-# --- GLOBAL RUNTIME STATES ---
-auto_rotate_active = False
-rotate_interval = 5
-connection_rotate_active = False
-TAB1_BEGIN, TAB1_END = "# BEGIN TAB1\n", "# END TAB1\n"
-IPV6_GRACE_SECONDS = 180
-pending_ipv6_cleanup = []
-cleanup_lock = Lock()
 
-FORWARDERS_RUNNING = {}  # local_port -> socket server
-FORWARDER_LOCK = threading.Lock()
-SAVED_FORWARDERS = []    # Mảng lưu trạng thái Forwarder Tunnel
+@dataclass
+class ProxyInfo:
+    socks_port: int
+    rotate_min: int
+    status: str = "STARTING"
+    ip: str = "-"
+    ip_type: str = "-"
+    country: str = "-"
+    ping_ms: str = "-"
+    check_ms: str = "-"
 
-# --- ADVANCED WRITABLE LOGGING SYSTEM ---
-def write_sys_log(msg, type="INFO"):
-    tm = time.strftime("%Y-%m-%d %H:%M:%S")
-    formatted_msg = f"[{tm}] [{type}] {msg}\n"
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(formatted_msg)
 
-def read_sys_logs(lines_count=30):
-    if not os.path.exists(LOG_FILE):
-        return "> Hệ thống sẵn sàng hoạt động..."
-    try:
-        with open(LOG_FILE, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-            return "".join(lines[-lines_count:])
-    except:
-        return "> Lỗi đọc file nhật ký."
+# ==============================================================================
+# 2. CORE ENGINE: QUẢN LÝ 1 PROCESS TOR - NHIỀU CỔNG CENTRALIZED
+# ==============================================================================
+class TorSingleProcessManager:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.proxies_db = {}
+        self.ports_history = []
+        self.load_state_from_disk()
 
-# --- PERSISTENCE STATE UTILS ---
-def save_user_config(data):
-    try:
-        with open(SAVE_DATA_PATH, "w", encoding='utf-8') as f:
-            json.dump(data, f, indent=4)
-        write_sys_log("Đã lưu cấu hình mạng IPv6 gốc xuống đĩa thành công.")
-    except Exception as e:
-        write_sys_log(f"Lỗi ghi cấu hình mạng gốc: {e}", "ERROR")
-
-def load_user_config():
-    if os.path.exists(SAVE_DATA_PATH):
+    def get_vps_ipv6_subnet(self):
         try:
-            with open(SAVE_DATA_PATH, "r", encoding='utf-8') as f:
-                return json.load(f)
-        except:
-            return {}
-    return {}
+            result = subprocess.run(["ip", "-6", "addr", "show"], capture_output=True, text=True, timeout=2)
+            for line in result.stdout.splitlines():
+                if "inet6" in line and "global" in line and "temporary" not in line:
+                    return line.strip().split()[1]
+        except Exception:
+            pass
+        return "Không tìm thấy Subnet"
 
-def save_forwarders_state():
-    try:
-        with open(JSON_STATE_FILE, 'w', encoding='utf-8') as f:
-            state_to_save = [{
-                'original': item['original'],
-                'local': item['local'],
-                'ip': item['ip'],
-                'status': item['status'],
-                'ping_ms': item['ping_ms']
-            } for item in SAVED_FORWARDERS]
-            json.dump(state_to_save, f, indent=4)
-    except Exception as e:
-        write_sys_log(f"Lỗi lưu trạng thái Forwarder Tunnel: {e}", "ERROR")
+    def save_state_to_disk(self):
+        with self.lock:
+            try:
+                Path(STATE_FILE).parent.mkdir(parents=True, exist_ok=True)
+                with open(STATE_FILE, "w", encoding="utf-8") as f:
+                    json.dump(self.ports_history, f, ensure_ascii=False, indent=2)
+            except Exception as e:
+                print(f"Lỗi ghi trạng thái: {e}")
 
-def load_forwarders_state():
-    global SAVED_FORWARDERS
-    if os.path.exists(JSON_STATE_FILE):
+    def load_state_from_disk(self):
+        if not os.path.exists(STATE_FILE):
+            self.sync_from_torrc_file()
+            return
         try:
-            with open(JSON_STATE_FILE, 'r', encoding='utf-8') as f:
-                SAVED_FORWARDERS = json.load(f)
-            restart_saved_forwarders(silent=True)
-            write_sys_log(f"Đã nạp thành công {len(SAVED_FORWARDERS)} luồng Forwarder từ cơ sở dữ liệu.")
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                self.ports_history = json.load(f)
+            with self.lock:
+                for entry in self.ports_history:
+                    p = int(entry["port"])
+                    rm = int(entry.get("rotate_min", 5))
+                    if p not in self.proxies_db:
+                        self.proxies_db[p] = ProxyInfo(socks_port=p, rotate_min=rm, status="STARTING")
+            print(f">>> Khôi phục thành công {len(self.ports_history)} cổng từ ổ cứng...")
+            threading.Thread(target=self.apply_and_reload_torrc, daemon=True).start()
         except Exception as e:
-            write_sys_log(f"Lỗi nạp trạng thái Forwarder: {e}", "ERROR")
-            SAVED_FORWARDERS = []
-    else:
-        SAVED_FORWARDERS = []
+            print(f"Lỗi đọc file trạng thái: {e}")
 
-# --- NET UTILS ---
-def get_local_ip():
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except:
-        return "127.0.0.1"
-
-def get_sys_info():
-    iface = subprocess.getoutput("ip -4 route ls | grep default | awk '{print $5}'").strip() or "eth0"
-    prefix = subprocess.getoutput("ip -6 addr show scope global | grep inet6 | grep -v 'fe80' | head -n1 | awk '{print $2}' | cut -d'/' -f1 | awk -F: '{print $1\":\"$2\":\"$3\":\"$4}'").strip()
-    host_ip = ""
-    for url in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+    def sync_from_torrc_file(self):
+        if not os.path.exists(SINGLE_TORRC_PATH):
+            return
         try:
-            host_ip = requests.get(url, timeout=2).text.strip()
-            if host_ip:
+            content = Path(SINGLE_TORRC_PATH).read_text(encoding="utf-8")
+            ports = re.findall(r"HTTPTunnelPort\s+(?:0\.0\.0\.0:)?(\d+)", content)
+            with self.lock:
+                for p in ports:
+                    port = int(p)
+                    if not any(c["port"] == port for c in self.ports_history):
+                        self.ports_history.append({"port": port, "rotate_min": 5})
+                        self.proxies_db[port] = ProxyInfo(socks_port=port, rotate_min=5, status="STARTING")
+            if ports:
+                self.save_state_to_disk()
+                threading.Thread(target=self.apply_and_reload_torrc, daemon=True).start()
+        except Exception as e:
+            print(f"Lỗi đồng bộ torrc: {e}")
+
+    def apply_and_reload_torrc(self):
+        """Tổng hợp danh sách cổng và sinh file torrc hoàn chỉnh."""
+        with self.lock:
+            base_rotate_min = int(self.ports_history[0].get("rotate_min", 5)) if self.ports_history else 5
+            ports_lines = []
+            for entry in self.ports_history:
+                p = int(entry["port"])
+                rm = int(entry.get("rotate_min", base_rotate_min))
+                ports_lines.append(f"HTTPTunnelPort 0.0.0.0:{p}")
+                if p not in self.proxies_db:
+                    self.proxies_db[p] = ProxyInfo(socks_port=p, rotate_min=rm, status="STARTING")
+
+            ports_config = "\n".join(ports_lines)
+            rotate_seconds = max(60, base_rotate_min * 60)
+
+        content = f"""User root
+RunAsDaemon 1
+DataDirectory {SINGLE_TOR_DATA}
+ControlPort 127.0.0.1:{SINGLE_CONTROL_PORT}
+
+CookieAuthentication 0
+AvoidDiskWrites 1
+ClientUseIPv6 1
+ClientPreferIPv6ORPort auto
+UseMicrodescriptors 1
+
+NewCircuitPeriod {rotate_seconds}
+MaxCircuitDirtiness {rotate_seconds}
+
+ExitNodes {{vn}}
+StrictNodes 0
+NumEntryGuards 4
+CircuitBuildTimeout 30
+KeepalivePeriod 6
+ExitPolicy reject *:*
+IPv6Exit 1
+VirtualAddrNetworkIPv4 10.192.0.0/10
+
+# --- DANH SÁCH CỔNG HTTP TUNNEL MATRIX ---
+{ports_config}
+
+Log notice stdout
+"""
+        try:
+            Path(SINGLE_TOR_DATA).mkdir(parents=True, exist_ok=True)
+            Path(SINGLE_TORRC_PATH).parent.mkdir(parents=True, exist_ok=True)
+            Path(SINGLE_TORRC_PATH).write_text(content, encoding="utf-8")
+        except Exception as e:
+            print(f"Lỗi ghi file hệ thống {SINGLE_TORRC_PATH}: {e}")
+            return
+
+        self._reload_tor_service()
+
+    def _service_cmd(self, action):
+        if shutil.which("systemctl"):
+            return ["systemctl", action, "tor"]
+        if shutil.which("service"):
+            return ["service", "tor", action]
+        return []
+
+    def _direct_tor_control(self, action):
+        if action in {"reload", "restart"}:
+            subprocess.run(["pkill", "-HUP", "tor"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if action == "reload":
+                return True
+        if action in {"stop", "restart"}:
+            subprocess.run(["pkill", "tor"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if action == "stop":
+                return True
+            time.sleep(0.5)
+        if action in {"start", "restart"}:
+            if not shutil.which("tor"):
+                return False
+            subprocess.Popen(["tor", "-f", SINGLE_TORRC_PATH], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        return False
+
+    def _reload_tor_service(self):
+        reloaded = False
+        for action in ("reload", "restart"):
+            cmd = self._service_cmd(action)
+            if not cmd:
                 break
-        except:
-            continue
-    if not host_ip:
-        host_ip = subprocess.getoutput("hostname -I | awk '{print $1}'").strip()
-    return iface, prefix, host_ip
+            result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode == 0:
+                reloaded = True
+                break
+        if not reloaded:
+            self._direct_tor_control("restart")
 
-def discover_proxy_check_host(port):
-    saved = load_user_config()
-    bind_ip = (saved.get("bind_ip") or "").strip()
-    candidates = []
-    if bind_ip and bind_ip not in ("0.0.0.0", "::"):
-        candidates.append(bind_ip)
-    host_ip = (saved.get("host_ip") or "").strip()
-    if host_ip:
-        candidates.append(host_ip)
-    iface_ip = subprocess.getoutput("hostname -I | awk '{print $1}'").strip()
-    if iface_ip:
-        candidates.append(iface_ip)
-    candidates.extend(["127.0.0.1", "localhost"])
+        with self.lock:
+            ports = [int(entry["port"]) for entry in self.ports_history]
+        for port in ports:
+            if self.proxies_db.get(port) and self.proxies_db[port].status in ["STARTING", "CHECKING"]:
+                threading.Thread(target=self.verify_proxy, args=(port,), daemon=True).start()
 
-    tried = set()
-    for host in candidates:
-        if not host or host in tried:
-            continue
-        tried.add(host)
+    def add_batch_ports(self, start_port, count, rotate_min):
+        with self.lock:
+            active_ports = {int(x["port"]) for x in self.ports_history}
+            actual_start_port = int(start_port)
+            allocated_count = 0
+            new_entries = []
+            while allocated_count < int(count):
+                if actual_start_port not in active_ports:
+                    new_entries.append({"port": actual_start_port, "rotate_min": int(rotate_min)})
+                    self.proxies_db[actual_start_port] = ProxyInfo(
+                        socks_port=actual_start_port, rotate_min=int(rotate_min), status="STARTING"
+                    )
+                    active_ports.add(actual_start_port)
+                    allocated_count += 1
+                actual_start_port += 1
+            self.ports_history.extend(new_entries)
+
+        self.save_state_to_disk()
+        self.apply_and_reload_torrc()
+
+    def remove_single_port(self, port):
+        port = int(port)
+        with self.lock:
+            self.proxies_db.pop(port, None)
+            self.ports_history = [x for x in self.ports_history if int(x["port"]) != port]
+        self.save_state_to_disk()
+        self.apply_and_reload_torrc()
+
+    def clean_all_system(self):
+        with self.lock:
+            self.proxies_db = {}
+            self.ports_history = []
+        self.save_state_to_disk()
+        blank_config = f"User root\nRunAsDaemon 1\nDataDirectory {SINGLE_TOR_DATA}\nExitPolicy reject *:*\n"
         try:
-            with socket.create_connection((host, int(port)), timeout=0.5):
-                return host
-        except:
-            continue
-    return "127.0.0.1"
+            Path(SINGLE_TORRC_PATH).write_text(blank_config, encoding="utf-8")
+            self._reload_tor_service()
+        except Exception:
+            pass
 
-def gen_ipv6(prefix):
-    return f"{prefix}:{random.getrandbits(16):x}:{random.getrandbits(16):x}:{random.getrandbits(16):x}:{random.getrandbits(16):x}"
+    def verify_proxy(self, port):
+        proxies = {"http": f"http://127.0.0.1:{port}", "https": f"http://127.0.0.1:{port}"}
+        self._update_ram(port, status="CHECKING")
 
-def is_3proxy_running():
-    for p in psutil.process_iter(['name']):
-        if "3proxy" in (p.info.get('name') or ""):
-            return True
-    return False
+        for _ in range(5):
+            try:
+                time.sleep(2.5)
+                started = time.time()
+                ip = None
+                for url in TIER1_IP_APIS:
+                    try:
+                        res = requests.get(url, proxies=proxies, timeout=4, verify=False)
+                        if res.status_code == 200 and res.text.strip():
+                            ip = res.text.strip()
+                            break
+                    except Exception:
+                        continue
 
-def ensure_3proxy_running():
-    if not os.path.exists(CONF_PATH):
-        return False
-    if is_3proxy_running():
-        return True
-    bin_path = resolve_3proxy_bin()
-    try:
-        os.system(f"{bin_path} {CONF_PATH} > /dev/null 2>&1")
-    except:
-        return False
-    return is_3proxy_running()
+                ping_ms = int((time.time() - started) * 1000)
+                if ip:
+                    ip_type = "IPv6" if ":" in ip else "IPv4"
+                    country = "Unknown"
+                    for api_url in COUNTRY_APIS:
+                        try:
+                            c_res = requests.get(api_url.format(ip), proxies=proxies, timeout=3, verify=False)
+                            if c_res.status_code == 200:
+                                body = c_res.json()
+                                country = body.get("country") or body.get("country_name") or "Unknown"
+                                break
+                        except Exception:
+                            continue
 
-def resolve_3proxy_bin():
-    for candidate in (BIN_PATH, "/usr/local/bin/3proxy", shutil.which("3proxy")):
-        if candidate and os.path.exists(candidate):
-            return candidate
-    return BIN_PATH
+                    check_ms = "Nghẽn tốc độ"
+                    try:
+                        speed_started = time.time()
+                        speed_res = requests.get(SPEED_URL, proxies=proxies, timeout=6, verify=False)
+                        duration = max(time.time() - speed_started, 0.001)
+                        if speed_res.status_code == 200:
+                            check_ms = f"{round((102400 * 8) / (1024 * 1024 * duration), 2)} Mbps"
+                    except Exception:
+                        pass
 
-def run_shell_fallback(commands):
-    for cmd in commands:
-        if os.system(cmd + " > /dev/null 2>&1") == 0:
-            return True
-    return False
+                    self._update_ram(
+                        port,
+                        status="LIVE",
+                        ip=ip,
+                        ip_type=ip_type,
+                        country=country,
+                        ping_ms=f"{ping_ms}ms",
+                        check_ms=check_ms,
+                    )
+                    return
+            except Exception:
+                pass
+        self._update_ram(port, status="DEAD", ip="-", ip_type="-", country="-", ping_ms="-", check_ms="-")
 
-def add_ipv6_addr(iface, ipv6):
-    return run_shell_fallback([f"ip -6 addr add {ipv6}/64 dev {iface}", f"/sbin/ip -6 addr add {ipv6}/64 dev {iface}"])
+    def check_all_parallel(self):
+        with self.lock:
+            ports = list(self.proxies_db.keys())
+        for p in ports:
+            threading.Thread(target=self.verify_proxy, args=(p,), daemon=True).start()
 
-def del_ipv6_addr(iface, ipv6):
-    return run_shell_fallback([f"ip -6 addr del {ipv6}/64 dev {iface}", f"/sbin/ip -6 addr del {ipv6}/64 dev {iface}"])
+    def _update_ram(self, port, **kwargs):
+        with self.lock:
+            item = self.proxies_db.get(int(port))
+            if item:
+                for k, v in kwargs.items():
+                    setattr(item, k, v)
 
-def flush_ipv6_addr(iface):
-    return run_shell_fallback([f"ip -6 addr flush dev {iface} scope global", f"/sbin/ip -6 addr flush dev {iface} scope global"])
+    def list_all(self):
+        with self.lock:
+            rows = [asdict(v) for v in self.proxies_db.values()]
+        return sorted(rows, key=lambda x: x["socks_port"])
 
-# --- CLEANUP EXPIRING IPV6 ENGINE ---
-def schedule_ipv6_cleanup(iface, ipv6):
-    if not iface or not ipv6:
-        return
-    with cleanup_lock:
-        pending_ipv6_cleanup.append({
-            "iface": iface,
-            "ipv6": ipv6,
-            "delete_after": time.time() + IPV6_GRACE_SECONDS
-        })
+    def get_console_logs(self, lines=250):
+        try:
+            if shutil.which("journalctl"):
+                return subprocess.check_output(["journalctl", "-u", "tor", "-n", str(lines), "--no-pager"], text=True).strip()
+        except Exception:
+            pass
+        return "Chưa có log hệ thống phát sinh hoặc thiếu quyền đọc."
 
-def cleanup_expired_ipv6():
-    now = time.time()
-    remain = []
-    with cleanup_lock:
-        for item in pending_ipv6_cleanup:
-            if item["delete_after"] > now:
-                remain.append(item)
-                continue
-            del_ipv6_addr(item['iface'], item['ipv6'])
-        pending_ipv6_cleanup[:] = remain
 
-# --- INTERNAL ROTATION ENGINE ---
-def rotate_all_internal():
-    s = load_user_config()
-    iface, prefix = s.get('iface', 'eth0'), s.get('prefix', '')
-    if not os.path.exists(CONF_PATH) or not prefix:
-        return 0
-    with open(CONF_PATH, "r", encoding="utf-8") as f:
-        lines = f.readlines()
-    new_lines, count = [], 0
-    for l in lines:
-        if "proxy -6" in l and "-e" in l:
-            old_ip = l.split("-e")[1].strip()
-            if old_ip:
-                schedule_ipv6_cleanup(iface, old_ip)
-            ip = gen_ipv6(prefix)
-            if not add_ipv6_addr(iface, ip):
-                continue
-            new_lines.append(l.split("-e")[0] + f"-e{ip}\n")
-            count += 1
-        else:
-            new_lines.append(l)
-    with open(CONF_PATH, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
-    os.system("pkill -USR1 3proxy")
-    return count
+manager = TorSingleProcessManager()
 
-def auto_rotate_loop():
-    global auto_rotate_active, rotate_interval, connection_rotate_active
-    last_rotate = 0
-    while True:
-        ensure_3proxy_running()
-        cleanup_expired_ipv6()
-        if connection_rotate_active:
-            rotate_all_internal()
-            time.sleep(1)
-            continue
-        if auto_rotate_active:
-            now = time.time()
-            if now - last_rotate >= max(1, rotate_interval) * 60:
-                rotate_all_internal()
-                last_rotate = now
-        time.sleep(1)
-
-# --- FORWARDER CORE PIPING & AUTH ---
-def parse_upstream(proxy_input):
-    parts = proxy_input.split(":")
-    if len(parts) == 4:
-        return (parts[0], int(parts[1]), parts[2], parts[3])
-    elif len(parts) == 2:
-        return (parts[0], int(parts[1]), "", "")
+# ==============================================================================
+# 3. ROUTING CONTROL LAYER (API & VIEWS)
+# ==============================================================================
+@app.before_request
+def auth_gate():
+    if request.endpoint == "login" or request.path.startswith("/static/"):
+        return None
+    if not session.get("logged_in"):
+        if request.path.startswith("/api/"):
+            return jsonify({"error": "Unauthorized"}), 401
+        return redirect(url_for("login"))
     return None
 
-def pipe(src, dst):
-    def run(s_in, s_out):
-        try:
-            while True:
-                data = s_in.recv(65535)
-                if not data:
-                    break
-                s_out.sendall(data)
-        except:
-            pass
-        finally:
-            try:
-                s_in.close()
-                s_out.close()
-            except:
-                pass
-    threading.Thread(target=run, args=(src,dst), daemon=True).start()
-    threading.Thread(target=run, args=(dst,src), daemon=True).start()
 
-def inject_proxy_auth(raw_request, auth_string):
-    try:
-        if raw_request.startswith(b'CONNECT'):
-            return raw_request.replace(b'\r\n\r\n', f'\r\nProxy-Authorization: Basic {auth_string}\r\n\r\n'.encode())
-        header = raw_request.decode(errors="ignore")
-        lines = header.split("\r\n")
-        new_lines = []
-        injected = False
-        for l in lines:
-            new_lines.append(l)
-            if l.lower().startswith("host:") and not injected:
-                new_lines.append(f"Proxy-Authorization: Basic {auth_string}")
-                injected = True
-        return ("\r\n".join(new_lines)).encode()
-    except:
-        return raw_request
-
-def handle_forwarder_client(client_socket, upstream_config):
-    remote_host, remote_port, user, pwd = upstream_config
-    proxy_sock = None
-    try:
-        proxy_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        proxy_sock.settimeout(10)
-        proxy_sock.connect((remote_host, remote_port))
-        req = client_socket.recv(65535)
-        if user and pwd:
-            auth = base64.b64encode(f"{user}:{pwd}".encode()).decode()
-            req = inject_proxy_auth(req, auth)
-        proxy_sock.sendall(req)
-        pipe(proxy_sock, client_socket)
-    except:
-        try:
-            client_socket.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-        except:
-            pass
-        finally:
-            try:
-                if proxy_sock:
-                    proxy_sock.close()
-                client_socket.close()
-            except:
-                pass
-
-def start_http_forwarder(local_port, upstream_config, listen_ip="0.0.0.0"):
-    def server_thread():
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        with FORWARDER_LOCK:
-            FORWARDERS_RUNNING[local_port] = srv
-        try:
-            srv.bind((listen_ip, local_port))
-            srv.listen(200)
-            srv.settimeout(0.5)
-            while local_port in FORWARDERS_RUNNING:
-                try:
-                    client, addr = srv.accept()
-                    threading.Thread(target=handle_forwarder_client, args=(client, upstream_config), daemon=True).start()
-                except:
-                    continue
-        finally:
-            with FORWARDER_LOCK:
-                if local_port in FORWARDERS_RUNNING:
-                    del FORWARDERS_RUNNING[local_port]
-    threading.Thread(target=server_thread, daemon=True).start()
-
-def stop_all_forwarders():
-    with FORWARDER_LOCK:
-        count = len(FORWARDERS_RUNNING)
-        for port in list(FORWARDERS_RUNNING.keys()):
-            try:
-                FORWARDERS_RUNNING.pop(port).close()
-            except:
-                pass
-        return count
-
-def restart_saved_forwarders(silent=False):
-    count = stop_all_forwarders()
-    iplan = get_local_ip()
-    with FORWARDER_LOCK:
-        for idx, f in enumerate(SAVED_FORWARDERS):
-            upstream = parse_upstream(f["original"])
-            if upstream:
-                new_local_port = LOCAL_PORT_START + idx
-                start_http_forwarder(new_local_port, upstream, listen_ip="0.0.0.0")
-                f["local"] = f"{iplan}:{new_local_port}"
-    if not silent:
-        save_forwarders_state()
-    return len(SAVED_FORWARDERS), count
-
-# --- INTEGRATED REALTIME CHECKER ENGINE ---
-def requests_proxies_for(proxy_str):
-    s = proxy_str.strip()
-    parts = s.split(":")
-    if len(parts) == 2:
-        host, port, auth = parts[0], parts[1], ""
-    elif len(parts) == 4:
-        host, port, user, pwd, auth = parts[0], parts[1], parts[2], parts[3], f"{parts[2]}:{parts[3]}@"
-    else:
-        return None
-    return {"http": f"http://{auth}{host}:{port}", "https": f"http://{auth}{host}:{port}"}
-
-def check_single_proxy(proxy_raw, full_check=False):
-    proxy_raw = proxy_raw.strip()
-    proxies = requests_proxies_for(proxy_raw)
-    ip, ping = None, None
-    try:
-        api = random.choice(TIER1_IP_APIS)
-        t0 = time.perf_counter()
-        r = requests.get(api, proxies=proxies, timeout=REQUEST_TIMEOUT, verify=False)
-        ping = round((time.perf_counter() - t0) * 1000, 2)
-        if r.ok and r.text.strip():
-            ip = r.json().get("ip", "").strip() if "json" in (r.headers.get("content-type") or "") else r.text.strip()
-    except:
-        pass
-
-    if not ip:
-        return {"status": "DIE", "original": proxy_raw, "local": "", "ip": "", "country": "", "speed_kbps": None, "ping_ms": None}
-
-    country, speed = None, None
-    if full_check:
-        apis = COUNTRY_APIS.copy()
-        random.shuffle(apis)
-        for api in apis:
-            try:
-                r = requests.get(api.format(ip), proxies=proxies, timeout=REQUEST_TIMEOUT, verify=False)
-                if r.ok:
-                    j = r.json()
-                    country = j.get("country") or j.get("countryCode") or j.get("country_name") or j.get("country_code")
-                    if country:
-                        break
-            except:
-                continue
-    return {"status": "LIVE", "original": proxy_raw, "local": "", "ip": ip, "country": country, "speed_kbps": None, "ping_ms": ping}
-
-def process_proxy_batch_forwarder(raw_proxy_text, is_local_ip):
-    global SAVED_FORWARDERS
-    lines = [l.strip() for l in raw_proxy_text.strip().split("\n") if l.strip()]
-    new_forwarders = []
-
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS_TAB2) as executor:
-        future_to_proxy = {executor.submit(check_single_proxy, proxy, False): proxy for proxy in lines}
-        for future in future_to_proxy:
-            proxy_input = future_to_proxy[future]
-            try:
-                result = future.result()
-            except:
-                result = {"status": "DIE", "original": proxy_input, "local": "", "ip": "", "country": "", "speed_kbps": None, "ping_ms": None}
-            new_forwarders.append({
-                "original": proxy_input, "local": "", "ip": result["ip"] or "-", "status": result["status"], "ping_ms": result["ping_ms"]
-            })
-    with FORWARDER_LOCK:
-        SAVED_FORWARDERS.extend(new_forwarders)
-    restart_saved_forwarders()
-    return SAVED_FORWARDERS
-
-# --- SECURITY SYSTEM CONTROL ---
-@app.before_request
-def require_login():
-    if 'logged_in' not in session and request.endpoint not in ['login', 'static']:
-        return redirect(url_for('login'))
-    if not FORWARDERS_RUNNING and SAVED_FORWARDERS and request.endpoint not in ['login', 'static']:
-        restart_saved_forwarders(silent=True)
-
-@app.route('/login', methods=['GET', 'POST'])
+@app.route("/login", methods=["GET", "POST"])
 def login():
-    err = False
-    if request.method == 'POST':
-        if request.form.get('username') == ADMIN_USER and request.form.get('password') == ADMIN_PASS:
-            session['logged_in'] = True
-            return redirect(url_for('index'))
-        err = True
-    return render_template_string(LOGIN_HTML, error=err)
+    error = None
+    if request.method == "POST":
+        if request.form.get("password") == ADMIN_PASSWORD:
+            session.clear()
+            session["logged_in"] = True
+            return redirect(url_for("dashboard"))
+        error = "Mật khẩu quản trị không chính xác"
+    return render_template_string(LOGIN_HTML, error=error)
 
-@app.route('/logout')
+
+@app.route("/logout")
 def logout():
-    session.pop('logged_in', None)
-    return redirect(url_for('login'))
+    session.clear()
+    return redirect(url_for("login"))
 
-@app.route('/')
-def index():
-    iface, prefix, host_ip = get_sys_info()
-    return render_template_string(HTML_DASHBOARD, iface=iface, prefix=prefix, host_ip=host_ip, saved=load_user_config())
 
-# --- NATIVE IPV6 PROXY APIS ---
-@app.route('/api/deploy', methods=['POST'])
-def deploy():
-    try:
-        d = request.json
-        save_user_config(d)
-        iface, prefix, auth, bind = d['iface'], d['prefix'], d['auth'], d.get('bind_ip', '0.0.0.0')
-        cfg = []
-        flush_ipv6_addr(iface)
+@app.route("/")
+def dashboard():
+    return render_template_string(DASHBOARD_HTML, max_instances=MAX_INSTANCES, subnet=manager.get_vps_ipv6_subnet())
 
-        for i in range(int(d['count'])):
-            port = int(d['portStart']) + i
-            ip = None
-            for _ in range(3):
-                trial = gen_ipv6(prefix)
-                if add_ipv6_addr(iface, trial):
-                    ip = trial
-                    break
-            if not ip:
-                continue
-            cfg.append(f"proxy -6 -n -a -p{port} -i{bind} -e{ip}\n")
 
-        auth_part = f"auth strong\\nusers {auth.split(':')[0]}:CL:{auth.split(':')[1]}\\nallow {auth.split(':')[0]}" if (auth and ":" in auth) else "auth none\\nallow * *"
-        full = f"daemon\\nmaxconn 50000\\nnserver 1.1.1.1\\nstacksize 65536\\nflush\\n{auth_part}\\n{TAB1_BEGIN}{''.join(cfg)}{TAB1_END}"
-        with open(CONF_PATH, "w", encoding="utf-8") as f:
-            f.write(full.replace("\\n", "\n"))
-        os.system("pkill -9 3proxy > /dev/null 2>&1")
-        ensure_3proxy_running()
-        write_sys_log(f"Triển khai dải proxy gốc: Cấp phát thành công {d['count']} cổng IPv6.")
-        return jsonify({"message": "✅ Triển khai hệ thống IPv6 gốc thành công!"})
-    except Exception as e:
-        write_sys_log(f"Lỗi triển khai cấu hình gốc: {e}", "ERROR")
-        return jsonify({"message": f"❌ Deploy lỗi: {e}"}), 500
+@app.route("/api/stats")
+def api_stats():
+    rows = manager.list_all()
+    metrics = {
+        "cpu": psutil.cpu_percent(),
+        "ram": psutil.virtual_memory().percent,
+        "total": len(rows),
+        "live": len([x for x in rows if x["status"] == "LIVE"]),
+        "dead": len([x for x in rows if x["status"] == "DEAD"]),
+        "ipv6": len([x for x in rows if x["ip_type"] == "IPv6"]),
+    }
+    return jsonify({"system": metrics, "proxies": rows})
 
-@app.route('/api/list')
-def api_list():
-    t1 = []
-    if os.path.exists(CONF_PATH):
-        with open(CONF_PATH, "r", encoding="utf-8") as f:
-            for l in f:
-                if "proxy -6" in l:
-                    p = l.split("-p")[1].split()[0]
-                    ex = l.split("-e")[1].strip() if "-e" in l else "---"
-                    t1.append({"port": p, "exit": ex})
-    return jsonify({"proxies_tab1": t1})
 
-@app.route('/api/check/<int:port>')
-def check_proxy(port):
-    auth = ""
-    if os.path.exists(CONF_PATH):
-        with open(CONF_PATH, "r", encoding="utf-8") as f:
-            content = f.read()
-            if "users " in content:
-                try:
-                    u_p = content.split("users ")[1].split(":")[0] + ":" + content.split(":CL:")[1].split()[0]
-                    auth = f"{u_p}@"
-                except:
-                    pass
-    proxy_host = discover_proxy_check_host(port)
-    proxy_url = f"http://{auth}{proxy_host}:{port}"
-    for url in TIER1_IP_APIS:
+@app.route("/api/setup", methods=["POST"])
+def api_setup():
+    payload = request.get_json(force=True, silent=True) or {}
+    start_port = int(payload.get("start_port", 10000))
+    count = int(payload.get("count", 1))
+    rotate_min = int(payload.get("rotate_min", 5))
+
+    if count < 1 or count > MAX_INSTANCES:
+        return jsonify({"status": "error", "message": "Số lượng vượt định mức"}), 400
+    if not 1 <= start_port <= 65535 or start_port + count - 1 > 65535:
+        return jsonify({"status": "error", "message": "Dải cổng không hợp lệ"}), 400
+
+    threading.Thread(target=manager.add_batch_ports, args=(start_port, count, rotate_min), daemon=True).start()
+    return jsonify({"status": "success", "message": f"Đã xử lý dồn thành công {count} cổng proxy mới!"})
+
+
+@app.route("/api/check-all", methods=["POST"])
+def api_check_all():
+    manager.check_all_parallel()
+    return jsonify({"status": "success", "message": "Đang tiến hành quét dải cổng..."})
+
+
+@app.route("/api/stop-one", methods=["POST"])
+def api_stop_one():
+    port = int((request.get_json(force=True, silent=True) or {}).get("port"))
+    manager.remove_single_port(port)
+    return jsonify({"status": "success", "message": f"Đã gỡ cổng {port} khỏi cấu hình hệ thống"})
+
+
+@app.route("/api/stop-all", methods=["POST"])
+def api_stop_all():
+    manager.clean_all_system()
+    return jsonify({"status": "success", "message": "Đã làm sạch file cấu hình hệ thống và giải phóng cổng"})
+
+
+@app.route("/api/tor/logs")
+def api_tor_logs():
+    return jsonify({"logs": manager.get_console_logs()})
+
+
+@app.route("/api/torrc/raw", methods=["GET", "POST"])
+def api_torrc_raw():
+    if request.method == "POST":
+        payload = request.get_json(force=True, silent=True) or {}
+        new_content = payload.get("content", "").strip()
+        if not new_content:
+            return jsonify({"status": "error", "message": "Nội dung file cấu hình không được để trống!"}), 400
         try:
-            r = requests.get(url, proxies={"http": proxy_url, "https": proxy_url}, timeout=2) # Tối ưu hóa timeout mạng gốc để check siêu tốc
-            ip = r.json().get("ip", "").strip() if "json" in (r.headers.get("content-type") or "") else r.text.strip()
-            if ip and ":" in ip:
-                return jsonify({"status": "live", "ip": ip})
-        except:
-            continue
-    return jsonify({"status": "dead"})
+            Path(SINGLE_TORRC_PATH).write_text(new_content, encoding="utf-8")
+            manager.sync_from_torrc_file()
+            return jsonify({"status": "success", "message": "Đã lưu và nạp lại tệp torrc hệ thống thành công!"})
+        except Exception as e:
+            return jsonify({"status": "error", "message": f"Lỗi khi lưu file: {str(e)}"}), 500
 
-@app.route('/api/rotate_all')
-def api_rotate_all():
-    write_sys_log("Kích hoạt lệnh xoay toàn bộ IP của hệ thống mạng gốc.")
-    return jsonify({"count": rotate_all_internal()})
-
-@app.route('/api/rotate/<int:port>')
-def rotate_single(port):
     try:
-        s = load_user_config()
-        iface, prefix = s.get('iface', 'eth0'), s.get('prefix', '')
-        if not prefix or not os.path.exists(CONF_PATH):
-            return jsonify({"success": False})
-        new = gen_ipv6(prefix)
-        if not add_ipv6_addr(iface, new):
-            return jsonify({"success": False, "error": "Lỗi add IPv6"})
-        with open(CONF_PATH, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-        new_lines, found = [], False
-        for l in lines:
-            if f"-p{port}" in l and "-e" in l:
-                old_ip = l.split("-e")[1].strip()
-                schedule_ipv6_cleanup(iface, old_ip)
-                new_lines.append(l.split("-e")[0] + f"-e{new}\n")
-                found = True
-            else:
-                new_lines.append(l)
-        if found:
-            with open(CONF_PATH, "w", encoding="utf-8") as f:
-                f.writelines(new_lines)
-            os.system("pkill -USR1 3proxy")
-            write_sys_log(f"Đã xoay đơn lẻ đơn vị cổng gốc {port} ➔ {new}")
-        return jsonify({"success": found, "ip": new if found else None})
+        if os.path.exists(SINGLE_TORRC_PATH):
+            return jsonify({"content": Path(SINGLE_TORRC_PATH).read_text(encoding="utf-8")})
+        return jsonify({"content": "# File cấu hình hiện không tồn tại trên hệ thống"})
     except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({"content": f"# Lỗi đọc file hệ thống: {str(e)}"})
 
-@app.route('/api/delete/<int:port>')
-def delete_single(port):
+
+@app.route("/api/tor/control", methods=["POST"])
+def api_tor_control():
+    payload = request.get_json(force=True, silent=True) or {}
+    action = payload.get("action")
+    if action not in {"start", "stop", "restart", "reload"}:
+        return jsonify({"ok": False, "message": "Hành động không hợp lệ"}), 400
     try:
-        s = load_user_config()
-        iface = s.get('iface', 'eth0')
-        if not os.path.exists(CONF_PATH):
-            return jsonify({"success": False})
-        with open(CONF_PATH, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-        kept, removed = [], False
-        for l in lines:
-            if f"-p{port}" in l and "proxy -6" in l:
-                if "-e" in l:
-                    del_ipv6_addr(iface, l.split("-e")[1].strip())
-                removed = True
-                continue
-            kept.append(l)
-        if removed:
-            with open(CONF_PATH, "w", encoding="utf-8") as f:
-                f.writelines(kept)
-            os.system("pkill -USR1 3proxy")
-            write_sys_log(f"Đã hủy bỏ cổng proxy gốc: {port}")
-        return jsonify({"success": removed})
+        cmd = manager._service_cmd(action)
+        if cmd:
+            subprocess.run(cmd, check=True)
+        elif not manager._direct_tor_control(action):
+            return jsonify({"ok": False, "message": "Không tìm thấy systemctl/service hoặc binary tor"}), 500
+        if action in {"restart", "reload"}:
+            manager.apply_and_reload_torrc()
+        return jsonify({"ok": True, "message": f"Dịch vụ Tor đã thực hiện: {action}"})
     except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+        return jsonify({"ok": False, "message": str(e)}), 500
 
-@app.route('/api/flush')
-def api_flush():
-    try:
-        s = load_user_config()
-        flush_ipv6_addr(s.get('iface', 'eth0'))
-        os.system("pkill -9 3proxy > /dev/null 2>&1")
-        if os.path.exists(CONF_PATH):
-            os.remove(CONF_PATH)
-        write_sys_log("Xóa sạch toàn bộ cấu hình 3proxy mạng gốc.")
-        return jsonify({"success": True})
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
 
-@app.route('/api/status')
-def api_status():
-    st = {"running": is_3proxy_running(), "cpu": psutil.cpu_percent(), "ram": round(psutil.virtual_memory().used / 1024 / 1024)}
-    pc = 0
-    if os.path.exists(CONF_PATH):
-        with open(CONF_PATH, "r", encoding="utf-8") as f:
-            pc = sum(1 for l in f if "proxy -6" in l)
-    st["port_count"] = pc
-    st["logs"] = read_sys_logs(20)
-    return jsonify(st)
+@app.route("/api/export")
+def api_export():
+    lines = [f"127.0.0.1:{x['socks_port']}" for x in manager.list_all() if x["status"] == "LIVE"]
+    return "\n".join(lines) + ("\n" if lines else ""), 200, {"Content-Type": "text/plain; charset=utf-8"}
 
-@app.route('/api/install_3proxy', methods=['POST'])
-def install_3proxy():
-    commands = [
-        "wget -q https://github.com/3proxy/3proxy/releases/download/0.9.4/3proxy-0.9.4.x86_64.deb -O /tmp/3proxy.deb",
-        "dpkg -i /tmp/3proxy.deb || apt -f install -y",
-        "mkdir -p /etc/3proxy/logs", "cp /usr/bin/3proxy /usr/local/bin/ > /dev/null 2>&1", "chmod +x /usr/local/bin/3proxy"
-    ]
-    try:
-        write_sys_log("Khởi chạy lệnh cài đặt 3Proxy nhị phân từ kho lưu trữ.")
-        for cmd in commands:
-            subprocess.run(cmd, shell=True, check=True)
-        return jsonify({"message": "✅ Cài đặt 3Proxy hoàn tất thành công!"})
-    except Exception as e:
-        return jsonify({"message": f"❌ Lỗi cài đặt: {str(e)}"})
 
-@app.route('/api/auto_rotate/toggle', methods=['POST'])
-def toggle_auto_rotate():
-    global auto_rotate_active, rotate_interval, connection_rotate_active
-    d = request.json
-    auto_rotate_active, rotate_interval = d['active'], int(d['interval'])
-    if auto_rotate_active:
-        connection_rotate_active = False
-    saved = load_user_config()
-    saved.update({"autoRotateActive": auto_rotate_active, "autoDelay": rotate_interval, "connectionRotateActive": connection_rotate_active})
-    save_user_config(saved)
-    return jsonify({"success": True, "message": f"Tự động xoay {'BẬT' if auto_rotate_active else 'TẮT'}"})
-
-@app.route('/api/connection_rotate/toggle', methods=['POST'])
-def toggle_connection_rotate():
-    global connection_rotate_active, auto_rotate_active
-    connection_rotate_active = bool(request.json.get('active', False))
-    if connection_rotate_active:
-        auto_rotate_active = False
-        rotate_all_internal()
-    saved = load_user_config()
-    saved.update({"connectionRotateActive": connection_rotate_active, "autoRotateActive": auto_rotate_active})
-    save_user_config(saved)
-    return jsonify({"success": True, "message": f"Xoay theo từng kết nối mới {'BẬT' if connection_rotate_active else 'TẮT'}"})
-
-# --- FORWARDER & CHECKER EXTENSION APIS ---
-@app.route("/api/start_forwarders", methods=["POST"])
-def api_start_forwarders():
-    d = request.get_json(force=True)
-    try:
-        forwarders = process_proxy_batch_forwarder(d.get("proxies_raw", ""), d.get("is_local_ip", True))
-        return jsonify({"ok": True, "forwarders": forwarders})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)})
-
-@app.route("/api/check_single_forwarder_status", methods=["POST"])
-def api_check_single_forwarder_status():
-    orig = request.get_json(force=True).get("original_proxy", "")
-    res = check_single_proxy(orig, full_check=False)
-    with FORWARDER_LOCK:
-        for f in SAVED_FORWARDERS:
-            if f["original"] == orig:
-                f.update({"status": res["status"], "ip": res["ip"] or "-", "ping_ms": res["ping_ms"]})
-                break
-        save_forwarders_state()
-    return jsonify({"status": res["status"], "ip": res["ip"] or "-", "ping_ms": res["ping_ms"]})
-
-@app.route("/api/check_single", methods=["POST"])
-def api_check_single():
-    return jsonify(check_single_proxy(request.get_json(force=True).get("proxy", ""), full_check=True))
-
-@app.route("/api/get_local_forwarders", methods=["GET"])
-def api_get_local_forwarders():
-    return jsonify({"ok": True, "forwarders": SAVED_FORWARDERS})
-
-@app.route("/api/delete_forwarder", methods=["POST"])
-def api_delete_forwarder():
-    orig = request.get_json(force=True).get("original")
-    global SAVED_FORWARDERS
-    with FORWARDER_LOCK:
-        SAVED_FORWARDERS = [f for f in SAVED_FORWARDERS if f["original"] != orig]
-    restart_saved_forwarders()
-    return jsonify({"ok": True})
-
-@app.route("/api/delete_all_forwarders", methods=["POST"])
-def api_delete_all_forwarders():
-    cnt = stop_all_forwarders()
-    global SAVED_FORWARDERS; SAVED_FORWARDERS = []
-    save_forwarders_state()
-    return jsonify({"ok": True, "stopped_count": cnt})
-
-@app.route("/api/stop_all_forwarders_running", methods=["POST"])
-def api_stop_all_forwarders_running():
-    return jsonify({"ok": True, "stopped_count": stop_all_forwarders()})
-
-@app.route("/api/restart_all_forwarders", methods=["POST"])
-def api_restart_all_forwarders():
-    started, stopped = restart_saved_forwarders()
-    return jsonify({"ok": True, "started_count": started, "stopped_count": stopped})
-
-# --- TEMPLATES UI SYSTEM ---
+# ==============================================================================
+# 4. GIAO DIỆN FRONTEND DARK UI HIỆN ĐẠI KHÔNG BỂ FONT
+# ==============================================================================
 LOGIN_HTML = """
-<!DOCTYPE html>
-<html lang="vi">
-<head>
-    <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PROXY MANAGER LOGIN</title>
-    <style>
-        body { font-family: 'Inter', sans-serif; background: #0b0e14; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; color: white; }
-        .login-card { background: #151921; padding: 30px; border-radius: 16px; border: 1px solid #262c36; width: 300px; text-align: center; box-shadow: 0 10px 30px rgba(0,0,0,0.5); }
-        h2 { color: #3b82f6; margin-bottom: 20px; font-size: 1.2rem; letter-spacing: 2px; }
-        input { width: 100%; padding: 12px; margin-bottom: 15px; border-radius: 8px; border: 1px solid #262c36; background: #000; color: #fff; box-sizing: border-box; }
-        button { width: 100%; padding: 12px; border-radius: 8px; border: none; background: #3b82f6; color: #fff; font-weight: 700; cursor: pointer; }
-        .error { color: #ef4444; font-size: 0.8rem; margin-bottom: 10px; }
-    </style>
-</head>
-<body>
-    <div class="login-card">
-        <h2>PROXY MANAGER</h2>
-        {% if error %}<div class="error">Sai tài khoản hoặc mật khẩu!</div>{% endif %}
-        <form method="POST">
-            <input type="text" name="username" placeholder="Username" required>
-            <input type="password" name="password" placeholder="Password" required>
-            <button type="submit">ĐĂNG NHẬP</button>
-        </form>
-    </div>
+<!doctype html>
+<html lang="vi" class="h-full bg-slate-950">
+<head><meta charset="utf-8"><title>Đăng nhập Tor Matrix</title><script src="https://cdn.tailwindcss.com"></script></head>
+<body class="min-h-screen text-slate-100 flex items-center justify-center p-4">
+  <form method="post" class="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-2xl space-y-4">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div><p class="text-emerald-400 text-xs font-bold uppercase tracking-widest">Tor Centralized Engine</p><h1 class="text-2xl font-black mt-1">Hệ thống Đăng Nhập</h1></div>
+    {% if error %}<div class="text-sm bg-rose-500/10 text-rose-300 border border-rose-500/30 rounded-lg p-3">{{ error }}</div>{% endif %}
+    <input name="password" type="password" autofocus required placeholder="Mật khẩu" class="w-full bg-slate-950 border border-slate-700 rounded-xl px-3 py-3 outline-none focus:border-emerald-500 text-sm">
+    <button class="w-full bg-emerald-600 hover:bg-emerald-500 rounded-lg py-3 font-bold transition text-sm">Vào bảng điều khiển</button>
+  </form>
 </body>
 </html>
 """
 
-HTML_DASHBOARD = r"""
-<!DOCTYPE html>
-<html lang="vi">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>PROXY MANAGER & FORWARDER</title>
-    <link rel="stylesheet" href="https://stackpath.bootstrapcdn.com/bootstrap/4.5.2/css/bootstrap.min.css"/>
-    <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
-    <script src="https://stackpath.bootstrapcdn.com/bootstrap/4.5.2/js/bootstrap.min.js"></script>
-    <style>
-        :root { --bg: #0b0e14; --card: #151921; --card-border: #262c36; --primary: #3b82f6; --success: #10b981; --danger: #ef4444; --warning: #f59e0b; --text-main: #e2e8f0; --text-dim: #94a3b8; }
-        body { background: var(--bg); color: var(--text-main); font-family: -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; padding: 15px; }
-        .card { background: var(--card); border: 1px solid var(--card-border); border-radius: 12px; padding: 15px; margin-bottom: 15px; }
-        h3 { font-size: 0.85rem; text-transform: uppercase; color: var(--primary); border-bottom: 1px solid var(--card-border); padding-bottom: 8px; margin-bottom: 12px; font-weight: bold; }
-        input, select, textarea { width: 100%; padding: 8px 12px; background: #000; border: 1px solid var(--card-border); color: #fff; border-radius: 6px; font-size: 0.85rem; box-sizing: border-box; }
-        .btn-sm { font-weight: 600; font-size: 0.75rem; border-radius: 6px; padding: 6px 12px; }
-        .table-wrap { max-height: 520px; overflow-y: auto; background: #000; border: 1px solid var(--card-border); border-radius: 8px; }
-        table { width: 100%; border-collapse: collapse; }
-        th { background: #1f2937; color: var(--text-dim); font-size: 0.7rem; text-transform: uppercase; padding: 10px; position: sticky; top:0; z-index:5; }
-        td { padding: 8px 10px; border-bottom: 1px solid var(--card-border); font-size: 0.75rem; vertical-align: middle; }
-        #console { background: #05070a; color: #10b981; padding: 10px; border-radius: 6px; height: 140px; overflow-y: auto; font-family: monospace; font-size: 0.7rem; border: 1px solid #222; }
-        .status-badge { padding: 2px 6px; border-radius: 4px; font-size: 0.65rem; font-weight: bold; display: inline-block; }
-        .badge-live { background: rgba(16, 185, 129, 0.15); color: var(--success); border: 1px solid var(--success); }
-        .badge-dead { background: rgba(239, 68, 68, 0.15); color: var(--danger); border: 1px solid var(--danger); }
-        .badge-checking { background: rgba(245, 158, 11, 0.15); color: var(--warning); border: 1px solid var(--warning); }
-        .copy-btn { cursor: pointer; color: var(--primary); margin-left: 6px; font-size: 0.85rem; }
-        .copy-btn:hover { color: #60a5fa; }
-        .status-dot { height: 8px; width: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; }
-        .online { background: var(--success); } .offline { background: var(--danger); }
-        .btn-direct { background-color: #e67e22; color: #fff; font-weight: bold; font-size: 0.75rem; border-radius: 6px; border: none; padding: 8px 12px; transition: 0.2s; }
-        .btn-direct:hover { background-color: #d35400; transform: translateY(-1px); }
-        .ip-badge-tab2 { font-family: monospace; color: #38bdf8; background: rgba(56, 189, 248, 0.1); padding: 2px 6px; border-radius: 4px; border: 1px solid rgba(56, 189, 248, 0.2); word-break: break-all; }
-        .country-badge-tab2 { font-weight: bold; color: #fbbf24; background: rgba(251, 191, 36, 0.1); padding: 2px 6px; border-radius: 4px; border: 1px solid rgba(251, 191, 36, 0.2); }
-    </style>
-</head>
-<body>
-<div class="container-fluid">
-    <div class="d-flex justify-content-between align-items-center mb-3 border-bottom pb-2 border-secondary">
-        <div class="d-flex align-items-center" style="font-size:0.8rem;">
-            <div id="status-ind" class="mr-3"><span class="status-dot offline"></span> MONITOR TẮT</div>
-            <div class="text-muted">CPU: <span id="sys-cpu" class="text-white">0%</span> | RAM: <span id="sys-ram" class="text-white">0M</span> | PORT NATIVE: <span id="sys-port" class="text-white">0</span></div>
-            <a href="/logout" class="btn btn-outline-danger btn-sm ml-3">Đăng xuất</a>
-        </div>
+DASHBOARD_HTML = """
+<!doctype html>
+<html lang="vi" class="h-full bg-slate-950">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Tor Http Centralized Matrix</title><script src="https://cdn.tailwindcss.com"></script></head>
+<body class="text-slate-100 min-h-screen font-sans">
+  <header class="sticky top-0 z-30 border-b border-slate-800 bg-slate-950/95 backdrop-blur">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+      <div><p class="text-xs text-emerald-400 font-black uppercase tracking-widest">Single-Process Architecture</p><h1 class="text-xl font-black">Bảng điều khiển Tor HTTP Matrix (/etc/tor/torrc)</h1></div>
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <span class="px-3 py-2 rounded-lg border border-slate-800 bg-slate-900 text-blue-400 font-mono">Mạng Subnet: {{ subnet }}</span>
+        <span class="px-3 py-2 rounded-lg border border-slate-800 bg-slate-900">Giới hạn: {{ max_instances }} cổng</span>
+        <a href="/logout" class="px-3 py-2 rounded-lg border border-rose-800 bg-rose-950/50 text-rose-200">Thoát</a>
+      </div>
     </div>
+  </header>
 
-    <ul class="nav nav-tabs border-secondary mb-3" id="mainTabStructure">
-        <li class="nav-item"><a class="nav-link active bg-dark text-white" id="nav-native-tab" data-toggle="tab" href="#tab-native">Proxy & IPv6 </a></li>
-        <li class="nav-item"><a class="nav-link text-white" id="nav-forwarder-tab" data-toggle="tab" href="#tab-forwarder">Forwarder Tunnel Hub</a></li>
-    </ul>
+  <main class="max-w-7xl mx-auto p-4 space-y-5">
+    <section class="grid grid-cols-2 md:grid-cols-6 gap-3">
+      <div class="rounded-lg border border-slate-800 bg-slate-900 p-4"><p class="text-xs text-slate-400 uppercase font-bold">Tổng Cổng</p><p id="stat-total" class="text-3xl font-black">0</p></div>
+      <div class="rounded-lg border border-emerald-900 bg-emerald-950/30 p-4"><p class="text-xs text-emerald-300 uppercase font-bold">LIVE (Xanh)</p><p id="stat-live" class="text-3xl font-black text-emerald-300">0</p></div>
+      <div class="rounded-lg border border-rose-900 bg-rose-950/30 p-4"><p class="text-xs text-rose-300 uppercase font-bold">DEAD (Lỗi)</p><p id="stat-dead" class="text-3xl font-black text-rose-300">0</p></div>
+      <div class="rounded-lg border border-indigo-900 bg-indigo-950/30 p-4"><p class="text-xs text-indigo-300 uppercase font-bold">Mạch IPv6</p><p id="stat-ipv6" class="text-3xl font-black text-indigo-300">0</p></div>
+      <div class="rounded-lg border border-amber-900 bg-amber-950/30 p-4"><p class="text-xs text-amber-300 uppercase font-bold">CPU Host</p><p id="stat-cpu" class="text-2xl font-bold text-amber-500 mt-1">0%</p></div>
+      <div class="rounded-lg border border-sky-900 bg-sky-950/30 p-4"><p class="text-xs text-sky-300 uppercase font-bold">RAM Host</p><p id="stat-ram" class="text-2xl font-bold text-sky-500 mt-1">0%</p></div>
+    </section>
 
-    <div class="tab-content">
-        <div class="tab-pane fade show active" id="tab-native">
-            <div class="row">
-                <div class="col-md-4">
-                    <div class="card">
-                        <h3>⚙️ Cấu hình cấu trúc mạng gốc</h3>
-                        <div class="row">
-                            <div class="col-6"><label>IP Bind</label><select id="bind_ip"><option value="0.0.0.0">Public (0.0.0.0)</option><option value="127.0.0.1">Local (127.0.0.1)</option></select></div>
-                            <div class="col-6"><label>Số lượng Port</label><input type="number" id="count" value="{{ saved.count or 100 }}"></div>
-                        </div>
-                        <div class="row mt-2">
-                            <div class="col-6"><label>Cổng bắt đầu</label><input type="number" id="portStart" value="{{ saved.portStart or 2000 }}"></div>
-                            <div class="col-6"><label>Card mạng (Iface)</label><input type="text" id="iface" value="{{ saved.iface or iface }}"></div>
-                        </div>
-                        <label class="mt-2">Prefix IPv6 (/64)</label><input type="text" id="prefix" value="{{ saved.prefix or prefix }}">
-                        <label class="mt-2">IP Host hiển thị</label><input type="text" id="host_ip" value="{{ saved.host_ip or host_ip }}">
-                        <label class="mt-2">Auth Xác Thực (user:pass)</label><input type="text" id="auth" value="{{ saved.auth or '' }}" placeholder="user:pass">
-                        
-                        <div class="d-flex align-items-center justify-content-between mt-3 bg-dark p-2 rounded">
-                            <label class="m-0 font-weight-bold text-warning" style="font-size:0.75rem;">Tự động xoay dải (Delay phút):</label>
-                            <input type="number" id="autoDelay" value="{{ saved.autoDelay or 5 }}" class="form-control p-1 text-center" style="width:50px; height:28px;">
-                            <input type="checkbox" id="autoSwitch" onchange="toggleAuto()" style="width:20px; height:20px;" {% if saved.autoRotateActive %}checked{% endif %}>
-                        </div>
-                        <div class="d-flex align-items-center justify-content-between mt-2 bg-dark p-2 rounded">
-                            <label class="m-0 font-weight-bold text-info" style="font-size:0.75rem;">Xoay dải theo từng kết nối mới:</label>
-                            <input type="checkbox" id="connRotateSwitch" onchange="togglePerConnectionMode()" style="width:20px; height:20px;" {% if saved.connectionRotateActive %}checked{% endif %}>
-                        </div>
-
-                        <div class="mt-3 p-2 border border-warning rounded bg-dark">
-                            <label class="text-warning font-weight-bold mb-1" style="font-size:0.75rem;">⚡ Đồng bộ & Chuyển hướng Tab nhanh:</label>
-                            <button class="btn-direct btn-block" onclick="actionSwitchAndForwardDirectly()">Chuyển Tiếp Trực Tiếp Sang Forwarder ➔</button>
-                        </div>
-
-                        <div class="row mt-3">
-                            <div class="col-6"><button class="btn btn-primary btn-block btn-sm" onclick="deploy()">🚀 TRIỂN KHAI</button></div>
-                            <div class="col-6"><button class="btn btn-warning btn-block btn-sm text-dark font-weight-bold" onclick="rotateManual()">🔄 XOAY ALL IP</button></div>
-                        </div>
-                        <div class="row mt-2">
-                            <div class="col-6"><button class="btn btn-secondary btn-block btn-sm" onclick="install3Proxy()">🛠️ CÀI 3PROXY</button></div>
-                            <div class="col-6"><button class="btn btn-danger btn-block btn-sm" onclick="flushAll()">🗑️ XÓA SẠCH NATIVE</button></div>
-                        </div>
-                    </div>
-                </div>
-                <div class="col-md-8">
-                    <div class="card" style="min-height:560px;">
-                        <h3>📦 Bảng điều khiển IPv6 <button class="btn btn-info btn-sm float-right" onclick="checkAllNative()">🔍 CHECK LIVE ALL NATIVE</button><button class="btn btn-sm btn-secondary float-right mr-2" onclick="copyAllNativeProxy()">📋 COPY ALL LIST</button></h3>
-                        <div class="table-wrap" style="height:500px;">
-                            <table class="table table-dark m-0">
-                                <thead><tr><th>IP:PORT</th><th>IPv6 Exit Address</th><th>Status (LIVE → Target)</th><th>Thao tác</th></tr></thead>
-                                <tbody id="nativeTableBody"></tbody>
-                            </table>
-                        </div>
-                    </div>
-                </div>
-            </div>
+    <section class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div class="rounded-lg border border-slate-800 bg-slate-900 p-5 space-y-4">
+        <h2 class="font-black text-sm uppercase text-slate-300">Cộng dồn cổng mạng mới (Hỗ trợ tạo từ 1 proxy)</h2>
+        <div class="grid grid-cols-3 gap-3">
+          <label class="text-xs text-slate-400">Cổng đầu<input id="start-port" type="number" value="10000" class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-slate-100 focus:outline-none focus:border-emerald-500 text-xs font-mono"></label>
+          <label class="text-xs text-slate-400">Số lượng<input id="count" type="number" value="1" min="1" max="{{ max_instances }}" class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-slate-100 focus:outline-none focus:border-emerald-500 text-xs font-mono"></label>
+          <label class="text-xs text-slate-400">Xoay IP (m)<input id="rotate" type="number" value="5" min="1" class="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-2 text-slate-100 focus:outline-none focus:border-emerald-500 text-xs font-mono"></label>
         </div>
+        <button onclick="setupBatch()" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg py-2.5 font-black transition text-xs uppercase tracking-wide">Xác Nhận Khởi Tạo Dồn</button>
+      </div>
 
-        <div class="tab-pane fade" id="tab-forwarder">
-            <div class="row">
-                <div class="col-md-4">
-                    <div class="card">
-                        <h3>🔗 Tạo Forwarder Tunnel</h3>
-                        <div class="p-2 mb-2 rounded border border-success bg-dark" id="syncInfoBox">
-                            <label class="text-success font-weight-bold mb-0" style="font-size:0.75rem;">Nguồn nhận trực tiếp:</label>
-                            <div id="lblForwardSource" class="font-weight-bold text-white p-1" style="font-size:0.8rem; word-break:break-all;">Chưa nhận dữ liệu từ Trình Tạo Proxy</div>
-                        </div>
-                        
-                        <label class="text-warning font-weight-bold">Nhập danh sách Proxy cần Forwarder (Mồi):</label>
-                        <textarea id="proxyInputForwarder" class="form-control mb-2" rows="12" placeholder="Mỗi dòng 1 Proxy dạng IP:Port hoặc IP:Port:User:Pass..."></textarea>
-                        
-                        <div class="form-check form-check-inline mb-1">
-                            <input class="form-check-input" type="radio" name="ipChoiceFwd" id="radioLanF" checked><label class="form-check-label text-white">LAN IP</label>
-                        </div>
-                        <div class="form-check form-check-inline mb-1">
-                            <input class="form-check-input" type="radio" name="ipChoiceFwd" id="radioVpsF"><label class="form-check-label text-white">VPS IP</label>
-                        </div>
-                        <button id="createForwarderBtn" class="btn btn-primary btn-block btn-sm mt-1" onclick="createForwarders()">▶ KÍCH HOẠT TUNNEL MƯỢN IP</button>
-                        <div class="row mt-2">
-                            <div class="col-6"><button class="btn btn-danger btn-block btn-sm" onclick="deleteAllForwarders()">❌ Delete All Fwd</button></div>
-                            <div class="col-6"><button class="btn btn-info btn-block btn-sm" onclick="restartAllForwarders()">🔄 Restart All Fwd</button></div>
-                        </div>
-                        <button class="btn btn-warning btn-block btn-sm text-dark font-weight-bold mt-2" onclick="stopAllRunningForwarders()">■ Stop Running Fwd</button>
-                        <button class="btn btn-outline-info btn-block btn-sm mt-2" onclick="copyRunningPorts()">📋 Copy Danh sách Cổng Forwarder</button>
-                    </div>
-                </div>
-
-                <div class="col-md-8">
-                    <div class="card" style="min-height:560px;">
-                        <h3>
-                            <span>📦 Hệ thống Forwarder </span>
-                            <button class="btn btn-success btn-sm float-right text-dark font-weight-bold" onclick="startCheckAllForwardersAndChecker()">🩺 CHECK LIVE TẤT CẢ CÁC CỔNG</button>
-                        </h3>
-                        <div class="table-wrap" style="height:500px;">
-                            <table class="table table-dark m-0">
-                                <thead><tr>
-                                    <th style="width:23%;">Original Target Upstream <span class="copy-btn" onclick="copyAllForwarderTargets()" title="Copy tất cả Target mồi">📋</span></th>
-                                    <th style="width:20%;">Local Forwarder Port <span class="copy-btn" onclick="copyAllForwarderLocals()" title="Copy tất cả proxy trung chuyển">📋</span></th>
-                                    <th style="width:24%;">Exit IP Address (Real V4/V6)</th>
-                                    <th style="width:11%;">Country</th>
-                                    <th style="width:22%;">Thao tác / Trạng thái</th>
-                                </tr></thead>
-                                <tbody id="forwarderTableBody"></tbody>
-                            </table>
-                        </div>
-                    </div>
-                </div>
-            </div>
+      <div class="rounded-lg border border-slate-800 bg-slate-900 p-5 flex flex-col justify-between">
+        <div>
+          <h2 class="font-black text-sm uppercase text-slate-300 mb-2">Thao tác điều khiển Matrix nhanh</h2>
+          <div class="grid grid-cols-2 gap-2">
+            <button onclick="checkAll()" class="bg-violet-700 hover:bg-violet-600 rounded-lg py-2 font-bold text-xs transition">Quét Lại IP Toàn Bộ</button>
+            <button onclick="copyAllLive()" class="bg-emerald-700 hover:bg-emerald-600 rounded-lg py-2 font-bold text-xs transition">Copy Tất Cả Proxy LIVE</button>
+          </div>
         </div>
-    </div>
+        <div class="grid grid-cols-2 gap-2 mt-2">
+          <button onclick="exportLive()" class="bg-slate-800 hover:bg-slate-700 rounded-lg py-2 font-bold text-xs border border-slate-700 transition">Xuất File .TXT</button>
+          <button onclick="stopAll()" class="bg-rose-950 border border-rose-800 text-rose-300 hover:bg-rose-900 rounded-lg py-2 font-bold text-xs transition">Dừng & Clear Sạch Torrc</button>
+        </div>
+      </div>
 
-    <div class="card mt-1">
-        <h3>📄 Nhật ký hoạt động lưu trữ (Terminal Logs System)</h3>
-        <div id="console">...</div>
-    </div>
-</div>
+      <div class="rounded-lg border border-slate-800 bg-slate-900 p-5 flex flex-col justify-between">
+        <div>
+          <h2 class="font-black text-sm uppercase text-slate-300 mb-2">Dịch Vụ Linux Core System</h2>
+          <div class="flex gap-2">
+            <button onclick="controlTor('restart')" class="flex-1 bg-amber-600 hover:bg-amber-500 text-slate-950 font-black rounded-lg py-2 text-xs transition">Restart Core Tor</button>
+            <button onclick="controlTor('start')" class="flex-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg py-2 text-xs transition">Start</button>
+          </div>
+        </div>
+        <div class="bg-slate-950 p-2.5 rounded border border-slate-800/80 text-[11px] font-mono text-slate-400 mt-2">
+          Hệ thống ghi cấu hình tập trung vào file hệ thống gốc giúp giảm thiểu tối đa tài nguyên và dung lượng RAM.
+        </div>
+      </div>
+    </section>
 
-<div id="toast" style="position:fixed; bottom: 20px; right: 20px; z-index: 1000; min-width: 240px; background-color: #1e293b; color: #38bdf8; border: 1px solid #3b82f6; padding: 12px 18px; border-radius: 8px; opacity: 0; transition: opacity 0.4s; font-weight:bold; font-size:0.8rem; box-shadow:0 4px 12px rgba(0,0,0,0.5);"></div>
+    <section class="grid grid-cols-1 gap-4">
+      <div class="rounded-lg border border-slate-800 bg-slate-900 p-4 space-y-3">
+        <div class="flex justify-between items-center">
+          <h2 class="font-black text-sm uppercase text-slate-300">Trình Chỉnh Sửa Trực Tiếp File Cấu Hình Tổng: /etc/tor/torrc</h2>
+          <div class="space-x-1">
+            <button onclick="loadRawTorrc()" class="bg-slate-800 hover:bg-slate-700 text-slate-200 px-3 py-1 rounded text-xs border border-slate-700 transition">Đọc/Tải lại file</button>
+            <button onclick="saveRawTorrc()" class="bg-blue-600 hover:bg-blue-500 text-white px-4 py-1 rounded text-xs font-bold transition">Lưu & Nạp Cấu Hình</button>
+          </div>
+        </div>
+        <textarea id="torrc-raw-editor" rows="10" class="w-full bg-slate-950 p-3 rounded-lg border border-slate-800 text-slate-300 font-mono text-xs focus:outline-none focus:border-blue-500 whitespace-pre" placeholder="# Đang đọc nội dung file /etc/tor/torrc..."></textarea>
+      </div>
+    </section>
 
-<script>
-    let checkingState = {}; 
-    let isCheckingTab2 = false;
+    <section class="rounded-lg border border-slate-800 bg-slate-900 p-4 space-y-2">
+      <div class="flex justify-between items-center"><h2 class="font-black text-sm uppercase text-slate-300">Nhật ký lõi hệ thống dịch vụ Tor (Realtime Log)</h2><button onclick="fetchLogs()" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 px-3 py-1 rounded text-xs transition">Tải Lại Log</button></div>
+      <pre id="tor-logs-console" class="bg-slate-950 p-3 rounded-lg border border-slate-800 text-emerald-400 font-mono text-xs h-36 overflow-y-auto whitespace-pre-wrap">Đang phân tích log hệ thống...</pre>
+    </section>
 
-    function showToast(msg, count = 0){ 
-        let finalMsg = msg;
-        if (count > 0) finalMsg = `🎉 Đã sao chép thành công ${count} dòng dữ liệu!`;
-        const t = $("#toast"); t.text(finalMsg); t.css('opacity', 1); 
-        setTimeout(()=>t.css('opacity', 0), 3000); 
+    <section class="rounded-lg border border-slate-800 bg-slate-900 overflow-hidden">
+      <div class="p-3 bg-slate-950/50 border-b border-slate-800"><input id="search" oninput="renderTable()" placeholder="Tìm kiếm nhanh cổng mạng, quốc gia hoặc Exit IP..." class="w-full max-w-sm bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 outline-none focus:border-emerald-500 text-xs font-mono"></div>
+      <div class="overflow-x-auto"><table class="w-full text-xs text-left font-mono"><thead class="bg-slate-950 text-slate-400 uppercase border-b border-slate-800"><tr><th class="p-3">Proxy HTTP</th><th class="p-3">Exit IP Thiết Bị</th><th class="p-3">Trạng thái</th><th class="p-3">Cổng HTTP Port</th><th class="p-3">Chuẩn Mạng</th><th class="p-3">Quốc gia</th><th class="p-3">Tốc Độ Phản Hồi</th><th class="p-3 text-right">Hành động</th></tr></thead><tbody id="rows" class="divide-y divide-slate-800/60"></tbody></table></div>
+    </section>
+  </main>
+
+  <div id="toast" class="fixed bottom-4 right-4 hidden max-w-sm rounded-lg border p-4 shadow-xl z-50 text-xs font-bold"></div>
+
+  <script>
+    const csrfToken = "{{ csrf_token() }}";
+    let rows = [];
+
+    const fn = {
+      toast: function(m, ok=true) {
+        const el = document.getElementById("toast");
+        el.className = `fixed bottom-4 right-4 max-w-sm rounded-lg border p-4 shadow-xl z-50 text-xs font-bold ${ok ? "bg-emerald-950 border-emerald-700 text-emerald-100" : "bg-rose-950 border-rose-700 text-rose-100"}`;
+        el.textContent = m;
+        el.classList.remove("hidden");
+        setTimeout(() => el.classList.add("hidden"), 3000);
+      }
+    };
+
+    async function post(url, payload={}) {
+      const res = await fetch(url, { method: "POST", headers: {"Content-Type": "application/json", "X-CSRFToken": csrfToken}, body: JSON.stringify(payload) });
+      const data = await res.json();
+      fn.toast(data.message || data.error || "Tác vụ hoàn tất", res.ok && data.status !== "error" && data.ok !== false);
+      fetchStats();
+      return data;
+    }
+    async function fetchStats() {
+      try {
+        const res = await fetch("/api/stats"); const data = await res.json(); rows = data.proxies;
+        document.getElementById("stat-total").textContent = data.system.total; document.getElementById("stat-live").textContent = data.system.live;
+        document.getElementById("stat-dead").textContent = data.system.dead; document.getElementById("stat-ipv6").textContent = data.system.ipv6;
+        document.getElementById("stat-cpu").textContent = data.system.cpu + "%"; document.getElementById("stat-ram").textContent = data.system.ram + "%";
+        renderTable();
+      } catch(e) {}
+    }
+    function fetchLogs() { fetch("/api/tor/logs").then(r => r.json()).then(d => { const c = document.getElementById("tor-logs-console"); c.textContent = d.logs || "Trống"; c.scrollTop = c.scrollHeight; }); }
+    function controlTor(action) { post("/api/tor/control", { action }).then(() => setTimeout(fetchLogs, 1500)); }
+
+    function loadRawTorrc() {
+      fetch("/api/torrc/raw").then(r => r.json()).then(d => { document.getElementById("torrc-raw-editor").value = d.content; });
+    }
+    async function saveRawTorrc() {
+      const text = document.getElementById("torrc-raw-editor").value;
+      const res = await fetch("/api/torrc/raw", { method: "POST", headers: {"Content-Type": "application/json", "X-CSRFToken": csrfToken}, body: JSON.stringify({content: text}) });
+      const data = await res.json(); fn.toast(data.message || data.error, res.ok && data.status !== "error"); fetchStats();
     }
 
-    function copyToClipboard(text, successMsg, count = 0) {
-        if (!text || !text.trim()) { showToast("Không có dữ liệu để thực hiện sao chép."); return; }
-        navigator.clipboard.writeText(text).then(() => { showToast(successMsg, count); }).catch(err => { showToast('Lỗi: ' + err); });
+    function renderTable() {
+      const q = document.getElementById("search").value.toLowerCase();
+      const filtered = rows.filter(p => `${p.socks_port} ${p.ip} ${p.country}`.toLowerCase().includes(q));
+      document.getElementById("rows").innerHTML = filtered.map(p => {
+        const proxy = `127.0.0.1:${p.socks_port}`;
+        const statusClass = p.status === 'LIVE' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : (p.status === 'DEAD' ? 'bg-rose-500/10 text-rose-400 border border-rose-500/20' : 'bg-amber-500/10 text-amber-400 border border-amber-500/20');
+        return `<tr class="hover:bg-slate-900/40 transition">
+          <td class="p-3 font-bold text-emerald-300">${proxy}</td>
+          <td class="p-3 font-bold text-slate-200">${p.ip}</td>
+          <td class="p-3"><span class="px-2 py-0.5 rounded text-[10px] font-bold ${statusClass}">${p.status}</span></td>
+          <td class="p-3 text-slate-400 font-bold">${p.socks_port}</td>
+          <td class="p-3 text-slate-500">${p.ip_type}</td>
+          <td class="p-3 text-slate-300">${p.country}</td>
+          <td class="p-3 text-slate-400">⚡ ${p.ping_ms} / ⏳ ${p.check_ms}</td>
+          <td class="p-3 text-right"><button onclick="copyStr(${p.socks_port})" class="px-2 py-1 bg-emerald-950 text-emerald-400 border border-emerald-900 rounded text-[11px]">Copy</button> <button onclick="stopOne(${p.socks_port})" class="px-2 py-1 bg-slate-800 text-rose-400 rounded text-[11px] ms-1">Gỡ</button></td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="8" class="p-4 text-center text-slate-600">Dải cổng trống hoặc không có dữ liệu</td></tr>`;
     }
 
-    // --- THUẬT TOÁN ĐỌC DOM SỬA LỖI COPY ALL TAB 1 THUẦN TÚY ---
-    function copyAllNativeProxy() {
-        const auth = document.getElementById('auth').value;
-        const entries = document.querySelectorAll('#nativeTableBody tr');
-        if(entries.length === 0) { showToast("Không có danh sách cổng mạng gốc để copy."); return; }
-        let fullList = "";
-        entries.forEach(row => {
-            const el = row.querySelector('td:first-child b');
-            if (el) {
-                const entryText = el.innerText.trim();
-                fullList += (auth && auth.includes(':')) ? `${entryText}:${auth}\n` : `${entryText}\n`;
-            }
-        });
-        copyToClipboard(fullList.trim(), "Đã copy toàn bộ danh sách proxy mạng gốc!", entries.length);
+    function copyStr(p) { navigator.clipboard.writeText(`127.0.0.1:${p}`).then(() => fn.toast("Đã copy proxy HTTP")); }
+    function copyAllLive() {
+      const txt = rows.filter(p => p.status === "LIVE").map(p => `127.0.0.1:${p.socks_port}`).join("\n");
+      if(!txt) { fn.toast("Không có proxy live", false); return; } navigator.clipboard.writeText(txt).then(() => fn.toast("Đã copy toàn bộ live!"));
     }
+    function setupBatch() { post("/api/setup", { start_port: Number(document.getElementById("start-port").value), count: Number(document.getElementById("count").value), rotate_min: Number(document.getElementById("rotate").value) }); }
+    function checkAll() { post("/api/check-all"); }
+    function stopOne(port) { post("/api/stop-one", {port}); }
+    function stopAll() { if(confirm("Xóa toàn bộ dải cổng?")) post("/api/stop-all"); }
+    function exportLive() { window.open("/api/export", "_blank"); }
 
-    // --- THUẬT TOÁN ĐỌC DOM SỬA LỖI COPY ALL ORIGINAL TAB 2 THUẦN TÚY ---
-    function copyAllForwarderTargets() {
-        const entries = document.querySelectorAll('#forwarderTableBody tr');
-        if(entries.length === 0) { showToast("Bảng Forwarder trống."); return; }
-        let fullList = "";
-        entries.forEach(row => {
-            const origText = row.getAttribute('data-original');
-            if(origText) fullList += origText.trim() + "\n";
-        });
-        copyToClipboard(fullList.trim(), "Đã copy toàn bộ Upstream Targets mồi!", entries.length);
-    }
-
-    // --- THUẬT TOÁN ĐỌC DOM SỬA LỖI COPY ALL LOCAL PORT TAB 2 THUẦN TÚY ---
-    function copyAllForwarderLocals() {
-        const entries = document.querySelectorAll('#forwarderTableBody tr');
-        if(entries.length === 0) { showToast("Bảng Forwarder trống."); return; }
-        let fullList = "";
-        entries.forEach(row => {
-            const localText = row.getAttribute('data-local');
-            if(localText) fullList += localText.trim() + "\n";
-        });
-        copyToClipboard(fullList.trim(), "Đã copy toàn bộ Proxy Forwarder nội bộ!", entries.length);
-    }
-
-    // --- COPY ĐƠN LẺ TỪNG DÒNG TAB 2 ---
-    function copySingleRowForwarder(localPort) {
-        const auth = document.getElementById('auth').value;
-        let proxyStr = localPort;
-        if (auth && auth.includes(':')) {
-            proxyStr = `${localPort}:${auth}`;
-        }
-        copyToClipboard(proxyStr.trim(), "Đã copy cấu hình proxy cổng hiện tại!", 1);
-    }
-
-    // --- XÓA ĐƠN LẺ TỪNG DÒNG TAB 2 ---
-    async function deleteSingleRowForwarder(originalTarget) {
-        if(confirm(`Xóa cấu hình Forwarder cho luồng: ${originalTarget}?`)) {
-            const resp = await fetch("/api/delete_forwarder", {
-                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({original: originalTarget})
-            });
-            const d = await resp.json();
-            if(d.ok) {
-                refreshForwarderTable();
-                showToast("Đã loại bỏ luồng Forwarder thành công.");
-            }
-        }
-    }
-
-    function actionSwitchAndForwardDirectly() {
-        const hostIp = document.getElementById('host_ip').value;
-        const portStart = parseInt(document.getElementById('portStart').value) || 2000;
-        const count = parseInt(document.getElementById('count').value) || 100;
-        const auth = document.getElementById('auth').value;
-
-        if (!hostIp) { alert("Vui lòng cấu hình trường IP Host hiển thị hợp lệ."); return; }
-
-        let rawGeneratedList = "";
-        for (let i = 0; i < count; i++) {
-            const currentPort = portStart + i;
-            rawGeneratedList += (auth && auth.includes(':')) ? `${hostIp}:${currentPort}:${auth}\n` : `${hostIp}:${currentPort}\n`;
-        }
-
-        document.getElementById('proxyInputForwarder').value = rawGeneratedList.trim();
-        document.getElementById('lblForwardSource').innerText = `Đã đồng bộ ${count} cổng từ Trình Tạo Proxy (${hostIp}:${portStart}➔${portStart + count - 1})`;
-        document.getElementById('lblForwardSource').style.color = "#10b981";
-
-        $('#mainTabStructure a[href="#tab-forwarder"]').tab('show');
-        showToast("⚡ Đã đồng bộ luồng proxy và chuyển sang Tab 2!");
-    }
-
-    async function deploy(){
-        const data = {
-            bind_ip: document.getElementById('bind_ip').value, iface: document.getElementById('iface').value,
-            prefix: document.getElementById('prefix').value, host_ip: document.getElementById('host_ip').value,
-            auth: document.getElementById('auth').value, portStart: document.getElementById('portStart').value,
-            count: document.getElementById('count').value, autoDelay: document.getElementById('autoDelay').value,
-            autoRotateActive: document.getElementById('autoSwitch').checked, connectionRotateActive: document.getElementById('connRotateSwitch').checked
-        };
-        showToast("Đang kích hoạt và gán dải mạng gốc...");
-        const res = await fetch('/api/deploy', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)});
-        await loadNativeData(); checkAllNative();
-    }
-
-    async function loadNativeData(){
-        const res = await fetch('/api/list'); const data = await res.json();
-        const host = document.getElementById('host_ip').value;
-        document.getElementById('nativeTableBody').innerHTML = data.proxies_tab1.map(p => `<tr>
-            <td><b>${host}:${p.port}</b></td>
-            <td><span class="ip-badge">${p.exit}</span></td>
-            <td><span id="check-native-${p.port}" class="status-badge">---</span></td>
-            <td>
-                <button class="btn btn-primary btn-sm px-2 py-1" onclick="checkNativeProxy('${p.port}')">🔍</button>
-                <button class="btn btn-warning btn-sm px-2 py-1 text-dark" onclick="rotateNativeSingle('${p.port}')">🔄</button>
-                <button class="btn btn-danger btn-sm px-2 py-1" onclick="deleteNativeSingle('${p.port}')">🗑️</button>
-            </td>
-        </tr>`).join('');
-    }
-
-    async function checkNativeProxy(port){
-        const el = document.getElementById(`check-native-${port}`);
-        el.innerText = "Checking"; el.className = "status-badge badge-checking";
-        try {
-            const res = await fetch(`/api/check/${port}`); const d = await res.json();
-            if(d.status === 'live') { el.innerText = `LIVE → ${d.ip}`; el.className = "status-badge badge-live"; }
-            else { el.innerText = "Dead"; el.className = "status-badge badge-dead"; }
-        } catch(e) { el.innerText = "Error"; el.className = "status-badge badge-dead"; }
-    }
-
-    async function checkAllNative() {
-        const rows = document.querySelectorAll('[id^="check-native-"]');
-        const jobs = [];
-        for (let row of rows) jobs.push(checkNativeProxy(row.id.split('-')[2]));
-        await Promise.all(jobs);
-    }
-
-    async function rotateNativeSingle(port){
-        const preEl = document.getElementById(`check-native-${port}`);
-        if (preEl) { preEl.innerText = "Xoay..."; preEl.className = "status-badge badge-checking"; }
-        const res = await fetch(`/api/rotate/${port}`); const d = await res.json();
-        await loadNativeData();
-        const el = document.getElementById(`check-native-${port}`);
-        if (el && d.success) { el.innerText = `LIVE → ${d.ip}`; el.className = "status-badge badge-live"; }
-    }
-
-    async function deleteSingleNative(port){
-        if (confirm(`Xóa cổng mạng ${port}?`)) { await fetch(`/api/delete/${port}`); await loadNativeData(); }
-    }
-
-    async function toggleAuto(){
-        const active = document.getElementById('autoSwitch').checked;
-        const interval = document.getElementById('autoDelay').value;
-        await fetch('/api/auto_rotate/toggle', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({active, interval})});
-        if (active) document.getElementById('connRotateSwitch').checked = false;
-    }
-
-    async function togglePerConnectionMode(){
-        const active = document.getElementById('connRotateSwitch').checked;
-        await fetch('/api/connection_rotate/toggle', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({active})});
-        if (active) document.getElementById('autoSwitch').checked = false;
-    }
-
-    async function rotateManual(){ await fetch('/api/rotate_all'); await loadNativeData(); checkAllNative(); }
-    async function flushAll(){ if (confirm("Xóa toàn bộ cấu hình mạng gốc?")) { await fetch('/api/flush'); await loadNativeData(); } }
-    async function install3Proxy(){ const res = await fetch('/api/install_3proxy', {method: 'POST'}); const d = await res.json(); showToast(d.message); }
-
-    async function refreshForwarderTable(){
-        const resp = await fetch("/api/get_local_forwarders"); const data = await resp.json();
-        if(!data.ok) return;
-        const tbody = $("#forwarderTableBody"); tbody.html("");
-        $("#forwarderCount").text(data.forwarders.length);
-        
-        data.forwarders.forEach(f=>{
-            const color = f.status=='LIVE'?'#10b981':'#ef4444';
-            tbody.append(`<tr id="row-fwd-${f.local.split(':')[1]}" data-original="${f.original}" data-local="${f.local}">
-                <td>${f.original}</td>
-                <td><b>${f.local}</b></td>
-                <td id="exit-ip-tab2-${f.local.split(':')[1]}"><span class="ip-badge-tab2">---</span></td>
-                <td id="country-tab2-${f.local.split(':')[1]}"><span class="country-badge-tab2">--</span></td>
-                <td>
-                    <div class="d-flex align-items-center gap-1">
-                        <button class="btn btn-primary btn-sm p-1 px-2 mr-1" onclick="checkSingleRowForwarder('${f.original}', '${f.local}')" title="Kiểm tra cổng này">🔍</button>
-                        <button class="btn btn-success btn-sm p-1 px-2 mr-1" onclick="copySingleRowForwarder('${f.local}')" title="Copy proxy cổng này">📋</button>
-                        <button class="btn btn-danger btn-sm p-1 px-2 mr-2" onclick="deleteSingleRowForwarder('${f.original}')" title="Xóa cổng này">🗑️</button>
-                        <span id="status-fwd-${f.local.split(':')[1]}" style="color:${color}; font-weight:bold; font-size:0.75rem;">${f.status}</span>
-                    </div>
-                </td>
-            </tr>`);
-        });
-    }
-
-    // HOẠT ĐỘNG TẠO XONG TỰ ĐỘNG CHECK LUÔN KHÔNG CẦN BẤM NÚT QUÉT LỚN
-    async function createForwarders(){
-        const raw = $("#proxyInputForwarder").val().trim();
-        if(!raw){ showToast("Vui lòng nạp danh sách proxy mồi!"); return; }
-        const isLocal = $("#radioLanF").is(":checked");
-        showToast("Đang kích hoạt đường truyền Tunnel...");
-        
-        const resp = await fetch("/api/start_forwarders", {
-            method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({proxies_raw: raw, is_local_ip: isLocal})
-        });
-        const d = await resp.json();
-        if(d.ok) { 
-            await refreshForwarderTable(); 
-            showToast("Kích hoạt bổ sung luồng Forwarder thành công. Hệ thống tự khởi động cơ chế quét...", d.forwarders.length); 
-            startCheckAllForwardersAndChecker(); // Gọi luôn hàm tự động check
-        }
-    }
-
-    // --- CHECK ĐƠN LẺ TỪNG CỔNG TAB 2 ---
-    async function checkSingleRowForwarder(originalProxy, localProxy) {
-        const port = localProxy.split(':')[1];
-        const statusEl = document.getElementById(`status-fwd-${port}`);
-        const exitIpEl = document.getElementById(`exit-ip-tab2-${port}`);
-        const countryEl = document.getElementById(`country-tab2-${port}`);
-
-        statusEl.innerText = "⏳ ..."; statusEl.style.color = "var(--warning)";
-
-        const resp = await fetch("/api/check_single", {
-            method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({proxy: originalProxy})
-        });
-        const res = await resp.json();
-        const status = res.status || "DIE";
-
-        if(status === "LIVE") {
-            statusEl.innerHTML = `<span class="status-badge badge-live">LIVE (${res.ping_ms}ms)</span>`;
-            exitIpEl.innerHTML = `<span class="ip-badge-tab2">${res.ip}</span>`;
-            countryEl.innerHTML = `<span class="country-badge-tab2">${res.country || "UN"}</span>`;
-        } else {
-            statusEl.innerHTML = `<span class="status-badge badge-dead">DIE</span>`;
-            exitIpEl.innerHTML = `<span style="color:var(--danger)">Offline</span>`;
-            countryEl.innerHTML = `<span class="country-badge-tab2" style="background:rgba(239,68,68,0.1); color:var(--danger); border-color:var(--danger);">--</span>`;
-        }
-    }
-
-    // --- THUẬT TOÁN CHECK NATIVE ĐỒNG BỘ IP V6/V4 RA BẢNG TAB 2 ---
-    async function startCheckAllForwardersAndChecker() {
-        if (isCheckingTab2) { showToast("Hệ thống check đang chạy ngầm!"); return; }
-        const rows = document.querySelectorAll('#forwarderTableBody tr');
-        if(rows.length === 0) { showToast("Không có cổng proxy nào ở bảng để quét."); return; }
-
-        isCheckingTab2 = true;
-        showToast("Hệ thống đang thực thi luồng check tự động toàn diện...");
-
-        for (let row of rows) {
-            const originalProxy = row.getAttribute('data-original');
-            const localProxy = row.getAttribute('data-local');
-            const port = localProxy.split(':')[1];
-            
-            const statusEl = document.getElementById(`status-fwd-${port}`);
-            const exitIpEl = document.getElementById(`exit-ip-tab2-${port}`);
-            const countryEl = document.getElementById(`country-tab2-${port}`);
-
-            statusEl.innerText = "⏳ Checking"; statusEl.style.color = "var(--warning)";
-
-            const resp = await fetch("/api/check_single", {
-                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({proxy: originalProxy})
-            });
-            const res = await resp.json();
-            const status = res.status || "DIE";
-
-            if(status === "LIVE") {
-                statusEl.innerHTML = `<span class="status-badge badge-live">LIVE (${res.ping_ms}ms)</span>`;
-                exitIpEl.innerHTML = `<span class="ip-badge-tab2">${res.ip}</span>`;
-                countryEl.innerHTML = `<span class="country-badge-tab2">${res.country || "UN"}</span>`;
-            } else {
-                statusEl.innerHTML = `<span class="status-badge badge-dead">DIE</span>`;
-                exitIpEl.innerHTML = `<span style="color:var(--danger)">Offline</span>`;
-                countryEl.innerHTML = `<span class="country-badge-tab2" style="background:rgba(239,68,68,0.1); color:var(--danger); border-color:var(--danger);">--</span>`;
-            }
-        }
-        isCheckingTab2 = false;
-        showToast("🩺 Quét hiệu năng toàn bộ hệ thống cổng mượn thành công!");
-    }
-
-    async function deleteAllForwarders(){
-        if(confirm("Xóa toàn bộ cấu hình Forwarder cũ?")){
-            await fetch("/api/delete_all_forwarders", {method:"POST"});
-            refreshForwarderTable();
-            showToast("Đã dọn sạch cấu hình Forwarder.");
-        }
-    }
-    async function stopAllRunningForwarders(){ await fetch('/api/stop_all_forwarders_running', {method:"POST"}); showToast("Đã ngắt socket các cổng."); }
-    async function restartAllForwarders(){ await fetch('/api/restart_all_forwarders', {method:"POST"}); refreshForwarderTable(); showToast("Đã khởi chạy lại Tunnel."); }
-    function copyRunningPorts(){
-        const rows = document.querySelectorAll('#forwarderTableBody tr');
-        let ports = "";
-        rows.forEach(r => { const txt = r.getAttribute('data-local'); if(txt) ports += txt + "\n"; });
-        copyToClipboard(ports.trim(), "Đã copy list cổng Tunnel!", rows.length);
-    }
-
-    $(document).ready(function() {
-        setInterval(async () => {
-            try {
-                const res = await fetch('/api/status'); const d = await res.json();
-                document.getElementById('status-ind').innerHTML = d.running ? `<span class="status-dot online"></span> NATIVE CHẠY` : `<span class="status-dot offline"></span> NATIVE TẮT`;
-                document.getElementById('sys-cpu').innerText = d.cpu + '%';
-                document.getElementById('sys-ram').innerText = d.ram + 'M';
-                document.getElementById('sys-port').innerText = d.port_count;
-                document.getElementById('console').innerText = d.logs;
-                document.getElementById('console').scrollTop = document.getElementById('console').scrollHeight;
-            } catch(e){}
-        }, 3000);
-
-        loadNativeData(); refreshForwarderTable();
-    });
-</script>
+    fetchStats(); fetchLogs(); loadRawTorrc();
+    setInterval(fetchStats, 5000); setInterval(fetchLogs, 15000);
+  </script>
 </body>
 </html>
 """
+
 
 if __name__ == "__main__":
-    cfg = load_user_config()
-    auto_rotate_active = bool(cfg.get('autoRotateActive', False))
-    rotate_interval = int(cfg.get('autoDelay', 5))
-    connection_rotate_active = bool(cfg.get('connectionRotateActive', False))
-    
-    threading.Thread(target=auto_rotate_loop, daemon=True).start()
-    load_forwarders_state()
-    
-    if not os.path.exists(BIN_PATH) and not shutil.which("3proxy"):
-        os.system("apt update && apt install -y sudo curl wget net-tools jq nano 3proxy iproute2")
-    os.system("mkdir -p /etc/3proxy")
-    
-    app.run(host='0.0.0.0', port=88, debug=False, threaded=True)
+    app.run(host=APP_HOST, port=APP_PORT, debug=False)

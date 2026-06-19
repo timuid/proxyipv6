@@ -1,0 +1,14 @@
+services:
+  proxyipv6:
+    build: .
+    container_name: tor-http-matrix
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      APP_PORT: "5050"
+      ADMIN_PASSWORD: "123"
+      STATE_FILE: /data/tor_matrix_state.json
+    volumes:
+      - ./data:/data
+      - /etc/tor:/etc/tor
+      - /var/lib/tor:/var/lib/tor
