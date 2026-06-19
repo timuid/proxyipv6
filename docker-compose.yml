@@ -1,14 +1,14 @@
 services:
   proxyipv6:
     build: .
-    container_name: proxyipv6
+    container_name: tor-http-matrix
     restart: unless-stopped
     network_mode: host
-    privileged: true
     environment:
-      SAVE_DATA_PATH: /data/config_save.json
-      JSON_STATE_FILE: /data/forwarder_state.json
-      LOG_FILE: /data/system_activity.log
+      APP_PORT: "5050"
+      ADMIN_PASSWORD: "123"
+      STATE_FILE: /data/tor_matrix_state.json
     volumes:
       - ./data:/data
-      - /etc/3proxy:/etc/3proxy
+      - /etc/tor:/etc/tor
+      - /var/lib/tor:/var/lib/tor

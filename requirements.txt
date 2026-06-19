@@ -1,4 +1,5 @@
 Flask>=3.0,<4
+Flask-WTF>=1.2,<2
 requests>=2.31,<3
 psutil>=5.9,<8
 urllib3>=2.0,<3

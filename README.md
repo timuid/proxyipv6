@@ -1,107 +1,90 @@
-# ProxyIPv6 Manager
+# Tor HTTP Centralized Matrix
 
-Ứng dụng web Flask quản lý 3proxy IPv6 native và Forwarder Tunnel. Giao diện tiếng Việt, tự đồng bộ IPv4/IPv6 khi VPS đổi IP, tự mở port tường lửa nếu máy có `ufw`, `firewalld` hoặc `iptables`, và hỗ trợ chạy Docker trên hầu hết Linux.
+Ứng dụng Flask quản lý **một process Tor duy nhất** và sinh nhiều cổng `HTTPTunnelPort` trong `/etc/tor/torrc`. Giao diện tiếng Việt hỗ trợ tạo dồn port, kiểm tra exit IP IPv4/IPv6, xem log Tor, chỉnh sửa `torrc` trực tiếp và xuất danh sách proxy HTTP đang LIVE.
 
 ## Tính năng chính
 
-- Tự phát hiện `iface`, IPv4 public và prefix IPv6 `/64` khi mở app hoặc khi IP thay đổi.
-- Tạo dải proxy IPv6 native bằng 3proxy.
-- Xoay toàn bộ IPv6 hoặc xoay từng cổng.
-- Forwarder Tunnel cho danh sách proxy dạng `ip:port` hoặc `ip:port:user:pass`.
-- Tự mở port TCP sau khi deploy hoặc restart forwarder.
-- UI tiếng Việt nền tối, hiệu ứng mượt và thông báo toast tự ẩn.
-- Cài/kiểm tra 3proxy qua nút trong giao diện hoặc chạy bằng Docker.
+- Quản lý tập trung một file `/etc/tor/torrc`, giảm số process và RAM so với chạy nhiều instance.
+- Tạo hàng loạt HTTP tunnel port từ một cổng bắt đầu.
+- Lưu trạng thái port vào `tor_matrix_state.json` và tự khôi phục sau khi restart app.
+- Kiểm tra proxy qua `127.0.0.1:PORT`, nhận diện IPv4/IPv6, quốc gia, ping và tốc độ cơ bản.
+- Chỉnh sửa raw `torrc` trên giao diện web kèm CSRF protection.
+- Docker/Compose host network để port Tor mở trực tiếp trên VPS.
 
-## Chạy nhanh bằng Docker (khuyến nghị)
-
-> Docker cần `network_mode: host` và `privileged: true` để container có quyền gán IPv6 vào card mạng host và mở port.
+## Chạy bằng Docker
 
 ```bash
 docker compose up -d --build
 ```
 
-Sau đó mở:
+Mở giao diện:
 
 ```text
-http://IP_VPS:88
+http://IP_VPS:5050
 ```
 
-Tài khoản mặc định:
+Mật khẩu mặc định:
 
 ```text
-admin / 123
+123
 ```
 
-Dữ liệu cấu hình được lưu trong thư mục `./data`. Xem log container:
+Nên đổi mật khẩu bằng biến môi trường `ADMIN_PASSWORD` trong `docker-compose.yml` trước khi dùng thật.
 
-```bash
-docker compose logs -f
-```
+## Cài Python thủ công
 
-Dừng ứng dụng:
-
-```bash
-docker compose down
-```
-
-## Cài Python thủ công trên Linux
-
-Bạn có thể dùng script tự nhận diện package manager:
+Có thể dùng script tự nhận diện distro:
 
 ```bash
 sudo sh scripts/install_python.sh
 ```
 
-Hoặc cài thủ công:
+Cài Tor và dependency hệ thống:
 
 ### Ubuntu/Debian
 
 ```bash
 sudo apt-get update -y
-sudo apt-get install -y python3 python3-venv python3-pip 3proxy iproute2 iptables curl wget
+sudo apt-get install -y tor python3 python3-venv python3-pip iproute2 curl
 ```
 
-### AlmaLinux/Rocky/CentOS/Fedora
+### RHEL/Fedora/Rocky/Alma
 
 ```bash
-sudo dnf install -y python3 python3-pip 3proxy iproute iptables curl wget || sudo yum install -y python3 python3-pip 3proxy iproute iptables curl wget
+sudo dnf install -y tor python3 python3-pip iproute curl || sudo yum install -y tor python3 python3-pip iproute curl
 ```
 
 ### Alpine
 
 ```bash
-sudo apk add --no-cache python3 py3-pip py3-virtualenv 3proxy iproute2 iptables curl wget
+sudo apk add --no-cache tor python3 py3-pip py3-virtualenv iproute2 curl
 ```
 
-## Chạy bằng Python venv
+## Chạy bằng venv
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
-sudo python app.py
+sudo APP_PORT=5050 ADMIN_PASSWORD='mat-khau-moi' python app.py
 ```
 
-Truy cập `http://IP_VPS:88`.
+## Biến môi trường
 
-## Cấu hình IPv6 cần có
+| Biến | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `APP_HOST` | `0.0.0.0` | IP bind Flask |
+| `APP_PORT` | `5050` | Port giao diện web |
+| `ADMIN_PASSWORD` | `123` | Mật khẩu đăng nhập |
+| `MAX_INSTANCES` | `1000` | Số port tối đa cho một lần setup |
+| `SINGLE_TORRC_PATH` | `/etc/tor/torrc` | File cấu hình Tor |
+| `SINGLE_TOR_DATA` | `/var/lib/tor` | DataDirectory Tor |
+| `STATE_FILE` | `tor_matrix_state.json` | File lưu trạng thái port |
+| `FLASK_SECRET_KEY` | random | Secret key Flask/CSRF |
 
-- VPS phải được nhà cung cấp cấp IPv6 routed prefix, thường là `/64`.
-- Nếu chạy Docker, dùng `network_mode: host` để app nhìn thấy card mạng thật.
-- App sẽ tự điền `Card mạng (Iface)`, `Prefix IPv6` và `IP Host hiển thị`; bạn vẫn có thể sửa tay nếu provider có cấu hình đặc biệt.
+## Lưu ý vận hành
 
-## Mở tường lửa
-
-Khi deploy native proxy hoặc restart forwarder, app sẽ thử mở port TCP bằng các công cụ đang có trên máy:
-
-- `ufw allow PORT/tcp` hoặc range.
-- `firewall-cmd --add-port` + reload.
-- `iptables` rule INPUT.
-
-Nếu máy không có các công cụ trên, log sẽ cảnh báo và bạn cần mở port từ firewall của nhà cung cấp VPS/security group.
-
-## Ghi chú bảo mật
-
-- Đổi `ADMIN_USER`, `ADMIN_PASS` và `app.secret_key` trong `app.py` trước khi dùng production.
-- Chỉ mở dải port cần dùng.
-- Với Docker, quyền `privileged` là cần thiết cho gán IPv6 nhưng làm tăng quyền của container; chỉ chạy trên VPS tin cậy.
+- App cần quyền ghi `/etc/tor/torrc` và reload/restart service Tor.
+- Nếu chạy Docker, nên dùng `network_mode: host` để các cổng `HTTPTunnelPort` nghe trực tiếp trên host.
+- Firewall/security group của VPS cần mở `APP_PORT` và dải port proxy bạn tạo.
+- Endpoint export chỉ xuất proxy dạng `127.0.0.1:PORT` vì Tor HTTP tunnel nghe local/host theo cấu hình hiện tại.
